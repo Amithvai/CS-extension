@@ -1,4 +1,4 @@
-version = 13
+version = 14
 
 cloudstream {
     description = "Nomat - Streaming Movie and TV Series"
@@ -9,6 +9,7 @@ cloudstream {
     tvTypes = listOf(
         "AsianDrama",
         "TvSeries",
+        "Anime",
         "Movie",
     )
 }

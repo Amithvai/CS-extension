@@ -14,6 +14,7 @@ import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
 
 /**
  * Auditori 2026-10-25:
@@ -192,14 +193,13 @@ class FileMoonByse : ExtractorApi() {
          */
         private fun solvePow(nonce: String, difficulty: Int): String? {
             if (difficulty <= 0) return "0"
+            val wordCount = ((difficulty + 31) / 32).coerceIn(1, 8)
             val prefix = (nonce + ":").toByteArray(Charsets.ISO_8859_1)
             val start = System.currentTimeMillis()
             var s = 0L
             while (s < MAX_POW_TRIES) {
-                // Optimasi: cukup hitung kata pertama — untuk difficulty <= 32, solved
-                // iff word-0 punya leading zeros >= difficulty.
                 val input = prefix + s.toString().toByteArray(Charsets.ISO_8859_1)
-                val words = byseHashWords(input, 1)
+                val words = byseHashWords(input, wordCount)
                 if (leadingZeroBits(words) >= difficulty) return s.toString()
                 s++
                 if (s % 4096 == 0L && System.currentTimeMillis() - start > POW_BUDGET_MS) return null
@@ -217,7 +217,7 @@ class FileMoonByse : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val code = url.trimEnd('/').substringAfterLast('/')
+        val code = url.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
         if (code.isBlank()) return
 
         val parentOrigin = runCatching {
@@ -226,8 +226,8 @@ class FileMoonByse : ExtractorApi() {
         }.getOrNull() ?: mainUrl
 
         // 1. Minta tantangan POW.
-        val captcha = runCatching {
-            app.post(
+        val captcha = try {
+            val res = app.post(
                 "$mainUrl/api/videos/$code/embed/captcha",
                 json = mapOf("fingerprint" to emptyMap<String, String>()),
                 headers = mapOf(
@@ -237,8 +237,19 @@ class FileMoonByse : ExtractorApi() {
                 ),
                 referer = referer,
                 timeout = 15_000L,
-            ).text.let { tryParseJson<ByseCaptcha>(it) }
-        }.getOrNull()
+            )
+            if (res.code in 200..299) {
+                tryParseJson<ByseCaptcha>(res.text)
+            } else {
+                logError(Exception("$name: captcha HTTP ${res.code} untuk $code"))
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
         if (captcha?.powToken == null || captcha.powNonce == null) {
             logError(Exception("$name: captcha challenge gagal untuk $code"))
             return
@@ -250,15 +261,26 @@ class FileMoonByse : ExtractorApi() {
             logError(Exception("$name: POW difficulty ${captcha.powDifficulty} tidak terjawab"))
             return
         }
-        val verified = runCatching {
-            app.post(
+        val verified = try {
+            val res = app.post(
                 "$mainUrl/api/videos/$code/embed/captcha/verify",
                 json = mapOf("pow_token" to captcha.powToken, "solution" to solution),
                 headers = mapOf("Accept" to "*/*"),
                 referer = referer,
                 timeout = 15_000L,
-            ).text.let { tryParseJson<ByseVerify>(it) }
-        }.getOrNull()
+            )
+            if (res.code in 200..299) {
+                tryParseJson<ByseVerify>(res.text)
+            } else {
+                logError(Exception("$name: verify HTTP ${res.code} untuk $code"))
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logError(e)
+            null
+        }
         val captchaToken = verified?.token
         if (verified?.status != "ok" || captchaToken.isNullOrBlank()) {
             logError(Exception("$name: verifikasi POW ditolak"))
@@ -274,19 +296,35 @@ class FileMoonByse : ExtractorApi() {
             "X-Embed-Referer" to "$parentOrigin/",
             "X-Embed-Parent" to "$parentOrigin/",
         )
+        var activeOrigin = mainUrl
         var root = fetchPlayback(code, mainUrl, embedHeaders, referer)
         if (root?.playback == null) {
-            val frame = runCatching {
-                app.get(
+            val frame = try {
+                val res = app.get(
                     "$mainUrl/api/videos/$code/embed/details",
                     headers = mapOf("Accept" to "application/json"),
                     referer = referer,
                     timeout = 15_000L,
-                ).text.let { tryParseJson<ByseDetails>(it) }
-            }.getOrNull()?.embedFrameUrl
+                )
+                if (res.code in 200..299) {
+                    tryParseJson<ByseDetails>(res.text)?.embedFrameUrl
+                } else {
+                    logError(Exception("$name: details HTTP ${res.code} untuk $code"))
+                    null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logError(e)
+                null
+            }
             val frameOrigin = frame?.let { runCatching { URI(it).let { u -> "${u.scheme}://${u.host}" } }.getOrNull() }
             if (!frameOrigin.isNullOrBlank() && frameOrigin != mainUrl) {
-                root = fetchPlayback(code, frameOrigin, embedHeaders, referer)
+                val fallbackRoot = fetchPlayback(code, frameOrigin, embedHeaders, referer)
+                if (fallbackRoot?.playback != null) {
+                    root = fallbackRoot
+                    activeOrigin = frameOrigin
+                }
             }
         }
         val playback = root?.playback
@@ -297,13 +335,24 @@ class FileMoonByse : ExtractorApi() {
 
         // 4. Susun key AES dari key_parts sesuai version.
         val parts = playback.keyParts
-        if (parts.isNullOrEmpty() || parts.size < 2) return
+        if (parts.isNullOrEmpty() || parts.size < 2) {
+            logError(Exception("$name: key_parts kosong untuk $code"))
+            return
+        }
         val v = playback.version
-        if (v < 1 || v > parts.size) return
-        val first = runCatching { b64UrlDecode(parts[v - 1]) }.getOrNull() ?: return
-        val second = runCatching { b64UrlDecode(parts[parts.size - 1 - v]) }.getOrNull() ?: return
-        val iv = runCatching { b64UrlDecode(playback.iv) }.getOrNull() ?: return
-        if (iv.size != 12) return
+        val firstIdx = v - 1
+        val secondIdx = parts.size - 1 - v
+        if (firstIdx !in parts.indices || secondIdx !in parts.indices) {
+            logError(Exception("$name: version key_parts tidak valid (v=$v, size=${parts.size})"))
+            return
+        }
+        val first = runCatching { b64UrlDecode(parts[firstIdx]) }.onFailure { logError(it) }.getOrNull() ?: return
+        val second = runCatching { b64UrlDecode(parts[secondIdx]) }.onFailure { logError(it) }.getOrNull() ?: return
+        val iv = runCatching { b64UrlDecode(playback.iv) }.onFailure { logError(it) }.getOrNull() ?: return
+        if (iv.size != 12) {
+            logError(Exception("$name: panjang IV tidak valid (${iv.size})"))
+            return
+        }
 
         val key = first + second
         if (key.size != 16 && key.size != 24 && key.size != 32) {
@@ -332,13 +381,14 @@ class FileMoonByse : ExtractorApi() {
             return
         }
 
-        val headers = mapOf("Referer" to "$mainUrl/")
+        val activeReferer = "$activeOrigin/"
+        val headers = mapOf("Referer" to activeReferer)
         for (src in sources) {
             val linkUrl = src.url!!
             val quality = src.height ?: src.label?.filter { it.isDigit() }?.toIntOrNull() ?: Qualities.Unknown.value
             if (linkUrl.contains(".m3u8", true) || src.mimeType?.contains("mpegurl", true) == true) {
                 runCatching {
-                    M3u8Helper.generateM3u8(name, linkUrl, "$mainUrl/", headers = headers)
+                    M3u8Helper.generateM3u8(name, linkUrl, activeReferer, headers = headers)
                         .forEach(callback)
                 }.onFailure { logError(it) }
             } else {
@@ -349,7 +399,7 @@ class FileMoonByse : ExtractorApi() {
                         url = linkUrl,
                         ExtractorLinkType.VIDEO
                     ) {
-                        this.referer = "$mainUrl/"
+                        this.referer = activeReferer
                         this.quality = quality
                     }
                 )
@@ -362,13 +412,24 @@ class FileMoonByse : ExtractorApi() {
         origin: String,
         headers: Map<String, String>,
         referer: String?
-    ): BysePlaybackRoot? = runCatching {
-        app.post(
+    ): BysePlaybackRoot? = try {
+        val res = app.post(
             "$origin/api/videos/$code/embed/playback",
             json = mapOf("fingerprint" to emptyMap<String, String>()),
             headers = headers,
             referer = referer,
             timeout = 15_000L,
-        ).text.let { tryParseJson<BysePlaybackRoot>(it) }
-    }.onFailure { logError(it) }.getOrNull()
+        )
+        if (res.code in 200..299) {
+            tryParseJson<BysePlaybackRoot>(res.text)
+        } else {
+            logError(Exception("$name: playback HTTP ${res.code} untuk $code"))
+            null
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logError(e)
+        null
+    }
 }

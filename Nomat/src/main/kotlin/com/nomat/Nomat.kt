@@ -6,8 +6,11 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.LoadResponse.Companion.addScore
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.network.CloudflareKiller
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
@@ -58,6 +61,7 @@ class Nomat : MainAPI() {
     override var name = "Nomat"
     override val hasMainPage = true
     override var lang = "id"
+    private val cloudflareKiller by lazy { CloudflareKiller() }
     override val supportedTypes =
             setOf(
                 TvType.Movie,
@@ -82,11 +86,32 @@ class Nomat : MainAPI() {
         return try {
             val document = fetchDocument("$mainUrl/${request.data.format(page)}")
             val items = document.select("a:has(.item-content)").mapNotNull { it.parseItem() }
-            newHomePageResponse(request.name, items)
+            newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logError(e)
             newHomePageResponse(request.name, emptyList())
         }
+    }
+
+    private suspend fun fetchOnce(url: String, referer: String?, useCloudflare: Boolean): Document? {
+        val res = app.get(
+            url,
+            referer = referer,
+            interceptor = if (useCloudflare) cloudflareKiller else null,
+            timeout = 15_000L
+        )
+        if (res.code !in 200..299) return null
+        if (res.headers["cf-mitigated"]?.equals("challenge", ignoreCase = true) == true) return null
+        val doc = res.document
+        if (
+            doc.title().contains("Just a moment", ignoreCase = true) &&
+            doc.selectFirst("script[src*=challenges.cloudflare.com], meta[content*=challenges.cloudflare.com]") != null
+        ) {
+            return null
+        }
+        return doc
     }
 
     /** Fetch dokumen dengan fallback multi-domain + negative cache.
@@ -94,22 +119,43 @@ class Nomat : MainAPI() {
     private suspend fun fetchDocument(url: String, referer: String? = null): Document {
         val host = hostOf(url)
         if (host != null && host !in KNOWN_HOSTS) {
-            return app.get(url, referer = referer, timeout = 15_000L).document
+            val res = app.get(url, referer = referer, timeout = 15_000L)
+            if (res.code !in 200..299) {
+                throw ErrorLoadingException("HTTP ${res.code} saat memuat $url")
+            }
+            return res.document
         }
         if (!isDead(host)) {
-            runCatching { app.get(url, referer = referer, timeout = 15_000L).document }.getOrNull()?.let { return it }
+            val doc = try {
+                fetchOnce(url, referer, useCloudflare = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logError(e)
+                null
+            }
+            if (doc != null) return doc
             markDead(host)
         }
-        for (domain in domains) {
-            val mirrorHost = hostOf(domain) ?: continue
-            if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = url.replace(host ?: "", mirrorHost)
-            val doc = runCatching { app.get(mirrorUrl, referer = referer, timeout = 15_000L).document }.getOrNull()
-            if (doc != null) {
-                mainUrl = domain
-                return doc
+        if (host != null) {
+            for (domain in domains) {
+                val mirrorHost = hostOf(domain) ?: continue
+                if (mirrorHost == host || isDead(mirrorHost)) continue
+                val mirrorUrl = url.replace("https://$host", domain).replace("http://$host", domain)
+                val doc = try {
+                    fetchOnce(mirrorUrl, referer, useCloudflare = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logError(e)
+                    null
+                }
+                if (doc != null) {
+                    mainUrl = domain
+                    return doc
+                }
+                markDead(mirrorHost)
             }
-            markDead(mirrorHost)
         }
         throw ErrorLoadingException("Semua domain Nomat tidak dapat diakses")
     }
@@ -125,9 +171,11 @@ class Nomat : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         return try {
-            val encodedQuery = URLEncoder.encode(query, "UTF-8")
+            val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
             val document = fetchDocument("$mainUrl/search/$encodedQuery/")
             document.select("a:has(.item-content)").mapNotNull { it.parseItem() }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logError(e)
             emptyList()
@@ -135,11 +183,12 @@ class Nomat : MainAPI() {
     }
 
     private fun Element.parseItem(): SearchResponse? {
-        val href = this.attr("href")
-        if (href.isNullOrBlank()) return null
+        val rawHref = this.attr("href")
+        if (rawHref.isBlank()) return null
+        val href = fixUrl(rawHref)
         val title = this.selectFirst(".title")?.text()?.trim() ?: return null
         val posterStyle = this.selectFirst(".poster")?.attr("style").orEmpty()
-        val poster = POSTER_URL_REGEX.find(posterStyle)?.groupValues?.get(1)
+        val poster = fixUrlNull(POSTER_URL_REGEX.find(posterStyle)?.groupValues?.getOrNull(1))
         val ratingText = this.selectFirst(".rtg")?.ownText()?.trim()
 
         // Badge kanan-atas: .qual biasa = kualitas (HD), .qual.eps = jumlah/label episode ("Eps. 10")
@@ -154,14 +203,14 @@ class Nomat : MainAPI() {
         return if (episode != null || title.contains("Season", true) || title.contains("Episode", true)) {
             newAnimeSearchResponse(title, href, TvType.TvSeries) {
                 posterUrl = poster
-                addQuality(quality ?: "")
+                if (!quality.isNullOrBlank()) addQuality(quality)
                 this.score = Score.from10(ratingText?.toDoubleOrNull())
                 if (episode != null) addSub(episode)
             }
         } else {
             newMovieSearchResponse(title, href, TvType.Movie) {
                 posterUrl = poster
-                addQuality(quality ?: "")
+                if (!quality.isNullOrBlank()) addQuality(quality)
                 this.score = Score.from10(ratingText?.toDoubleOrNull())
             }
         }
@@ -196,8 +245,10 @@ class Nomat : MainAPI() {
             val isSeries = safeUrl.contains("/serial-tv/") || document.select("div.video-episodes a").isNotEmpty()
 
             if (isSeries) {
-                val episodes = document.select("div.video-episodes a").map { eps ->
-                    val href = fixUrl(eps.attr("href"))
+                val episodes = document.select("div.video-episodes a").mapNotNull { eps ->
+                    val rawHref = eps.attr("href")
+                    if (rawHref.isBlank()) return@mapNotNull null
+                    val href = fixUrl(rawHref)
                     // Format baru 2026: /play/<slug>-<id>/<char> + label "Eps. N" (bukan lagi /episode-N).
                     val number = EPISODE_TEXT_REGEX.find(eps.text())?.groupValues?.get(1)?.toIntOrNull()
                         ?: EPISODE_PATH_REGEX.find(href)?.groupValues?.get(1)?.toIntOrNull()
@@ -226,7 +277,10 @@ class Nomat : MainAPI() {
                     addScore(rating ?: "")
                 }
             } else {
-                val playUrl = document.selectFirst("a:has(.play-btn), a[href*='nontonhemat'], [data-play], a[href*='player'], a[href*='watch'], a[href*='stream']")?.attr("href")
+                val playEl = document.selectFirst("a:has(.play-btn), a[href*='nontonhemat'], [data-play], a[href*='player'], a[href*='watch'], a[href*='stream']")
+                val rawPlayUrl = playEl?.attr("href")?.takeIf { it.isNotBlank() }
+                    ?: playEl?.attr("data-play")?.takeIf { it.isNotBlank() }
+                val playUrl = rawPlayUrl?.let { fixUrl(it) }
 
                 newMovieLoadResponse(title, safeUrl, TvType.Movie, playUrl ?: safeUrl) {
                     this.posterUrl = poster
@@ -239,9 +293,13 @@ class Nomat : MainAPI() {
                     addScore(rating ?: "")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ErrorLoadingException) {
+            throw e
         } catch (e: Exception) {
             logError(e)
-            newMovieLoadResponse("", normalizeUrl(url), TvType.Movie, normalizeUrl(url)) {}
+            throw ErrorLoadingException(e.message ?: "Gagal memuat detail")
         }
     }
 
@@ -255,8 +313,17 @@ class Nomat : MainAPI() {
             val safeData = normalizeUrl(data)
             val pageUrl = safeData.ifBlank { mainUrl }
 
+            val originReferer = if (hostOf(pageUrl) in KNOWN_HOSTS) {
+                runCatching {
+                    val u = URI(pageUrl)
+                    "${u.scheme}://${u.host}/"
+                }.getOrNull() ?: "$mainUrl/"
+            } else {
+                "$mainUrl/"
+            }
+
             // Halaman detail nomat → cari tombol play (link nontonhemat.link)
-            val detailDoc = fetchDocument(pageUrl, referer = mainUrl)
+            val detailDoc = fetchDocument(pageUrl, referer = originReferer)
 
             // Kasus 1: halaman yang diminta SUDAH halaman player (punya server-item)
             var hasServers = parseEmbedPage(detailDoc, pageUrl, subtitleCallback, callback)
@@ -266,20 +333,25 @@ class Nomat : MainAPI() {
             val playHref = detailDoc
                 .selectFirst("a:has(.play-btn), a[href*='nontonhemat']")
                 ?.attr("href")
+                ?.takeIf { it.isNotBlank() }
                 ?.let { fixUrl(it) }
 
             if (!playHref.isNullOrBlank()) {
                 // PENTING: nontonhemat.link menolak request tanpa Referer origin
                 // pemanggil (nomat.shop). Referer URL lengkap halaman juga ditolak
                 // ("Invalid Credentials"), jadi gunakan origin + trailing slash.
-                val originReferer = runCatching {
-                    val u = URI(pageUrl)
-                    "${u.scheme}://${u.host}/"
-                }.getOrNull() ?: "$mainUrl/"
-
-                val playDoc = runCatching {
-                    app.get(playHref, referer = originReferer, timeout = 15_000L).document
-                }.getOrNull()
+                val playDoc = try {
+                    val res = app.get(playHref, referer = originReferer, timeout = 15_000L)
+                    if (res.code in 200..299) res.document else {
+                        logError(Exception("HTTP ${res.code} saat memuat $playHref"))
+                        null
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logError(e)
+                    null
+                }
 
                 if (playDoc != null) {
                     hasServers = parseEmbedPage(playDoc, playHref, subtitleCallback, callback)
@@ -287,6 +359,10 @@ class Nomat : MainAPI() {
             }
 
             hasServers
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ErrorLoadingException) {
+            throw e
         } catch (e: Exception) {
             throw ErrorLoadingException(e.message ?: "Gagal memuat video")
         }
@@ -299,26 +375,41 @@ class Nomat : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         doc.select("track[kind=subtitles], .subtitle-option, [data-subtitle]").forEach { subEl ->
-            val subUrl = subEl.attr("src").takeIf { it.isNotBlank() }
+            val rawSubUrl = subEl.attr("src").takeIf { it.isNotBlank() }
                 ?: subEl.attr("data-src").takeIf { it.isNotBlank() }
                 ?: subEl.attr("data-subtitle").takeIf { it.isNotBlank() }
+            val subUrl = fixUrlNull(rawSubUrl)
             val lang = subEl.attr("srclang").takeIf { it.isNotBlank() } ?: subEl.attr("data-lang").takeIf { it.isNotBlank() } ?: "id"
             val label = subEl.attr("label").takeIf { it.isNotBlank() } ?: subEl.attr("data-label").takeIf { it.isNotBlank() } ?: lang
             subUrl?.let { subtitleCallback(newSubtitleFile(label, it)) }
         }
 
+        val found = AtomicBoolean(false)
+        val trackingCallback: (ExtractorLink) -> Unit = { link ->
+            found.set(true)
+            callback(link)
+        }
+
         val serverItems = doc.select("div.server-item")
         serverItems.amap { el ->
-            val encoded = el.attr("data-url")
+            val encoded = el.attr("data-url").trim()
             if (encoded.isNotBlank()) {
                 try {
-                    val decoded = base64Decode(encoded)
-                    loadExtractor(decoded, pageUrl, subtitleCallback, callback)
+                    val decoded = if (encoded.startsWith("http://") || encoded.startsWith("https://")) {
+                        encoded
+                    } else {
+                        base64Decode(encoded).trim()
+                    }
+                    if (decoded.isNotBlank()) {
+                        loadExtractor(decoded, pageUrl, subtitleCallback, trackingCallback)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     logError(e)
                 }
             }
         }
-        return serverItems.isNotEmpty()
+        return found.get()
     }
 }
