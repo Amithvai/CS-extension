@@ -45,13 +45,12 @@ private fun unwrapApiEnvelope(json: String): String {
 
 fun decryptString(input: String): String {
     val trimmed = input.trim()
+    if (trimmed.isEmpty()) throw IllegalArgumentException("Empty API response")
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) return unwrapApiEnvelope(trimmed)
-    return runCatching {
-        val normalized = normalizeCustomAlphabet(input)
-        val cipherBytes = base64ToBytes(normalized)
-        val plaintextBytes = decryptAes256Cbc(cipherBytes, key, iv)
-        val plaintext = String(plaintextBytes, Charsets.UTF_8)
-        val inner = tryParseJson<DecryptResult>(plaintext)?.result ?: plaintext
-        unwrapApiEnvelope(inner)
-    }.getOrDefault("")
+    val normalized = normalizeCustomAlphabet(input)
+    val cipherBytes = base64ToBytes(normalized)
+    val plaintextBytes = decryptAes256Cbc(cipherBytes, key, iv)
+    val plaintext = String(plaintextBytes, Charsets.UTF_8)
+    val inner = tryParseJson<DecryptResult>(plaintext)?.result ?: plaintext
+    return unwrapApiEnvelope(inner)
 }

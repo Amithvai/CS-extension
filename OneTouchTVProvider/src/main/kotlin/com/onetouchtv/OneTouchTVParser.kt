@@ -70,6 +70,9 @@ data class TrackItem(
 )
 
 data class ParserResponse(
+    val success: Boolean? = null,
+    val status: String? = null,
+    val code: Int? = null,
     val result: ParserResult? = null,
     val sources: List<SourceItem>? = null,
     val track: List<TrackItem>? = null,
@@ -84,6 +87,7 @@ data class ParserResult(
 
 fun parseSourcesAndTracks(decryptedJson: String): Pair<List<SourceItem>, List<TrackItem>> {
     val parsed = tryParseJson<ParserResponse>(decryptedJson) ?: return emptyList<SourceItem>() to emptyList<TrackItem>()
+    if (parsed.success == false) return emptyList<SourceItem>() to emptyList<TrackItem>()
     val sources = parsed.result?.sources ?: parsed.sources ?: emptyList()
     val tracks = parsed.result?.track ?: parsed.result?.tracks ?: parsed.track ?: parsed.tracks ?: emptyList()
     return sources to tracks
