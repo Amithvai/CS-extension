@@ -9,14 +9,21 @@ import java.net.URI
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class RpmResponse(
     val source: String? = null,
     val hlsVideoTiktok: String? = null,
     val cfNative: String? = null,
+)
+
+private data class RpmResolveResponse(
+    val ok: Boolean? = null,
+    val url: String? = null,
 )
 
 private fun String.cleanSlashes(): String = replace("\\/", "/")
@@ -66,10 +73,11 @@ class Ngefilm21Provider : MainAPI() {
 
         private val REGEX_RESIZE = Regex("""-\d+x\d+""")
         private val REGEX_RPM_ID = Regex("""rpmlive\.online.*?[#&?]id=([a-zA-Z0-9]+)|rpmlive\.online.*?#([a-zA-Z0-9]+)""")
-        private val REGEX_EMBED_ALL = Regex("""(?:src|data-litespeed-src)=["'](https?://(?!(?:www\.)?googletagmanager|www\.google|data:)[^"']+)["']""")
         private val REGEX_KRAKEN_SOURCE = Regex("""<source[^>]+src=["'](https:[^"']+)["']""")
         private val REGEX_KRAKEN_VIDEO = Regex("""src=["'](https:[^"']+/play/video/[^"']+)["']""")
-        private val REGEX_EP_NUMBER = Regex("""(\d+)""")
+        private val REGEX_EP_NUMBER = Regex("""(?:eps|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val REGEX_SEASON_NUMBER = Regex("""\bS(\d+)\b""", RegexOption.IGNORE_CASE)
+        private val REGEX_ANY_NUMBER = Regex("""(\d+)""")
         private val REGEX_NON_HEX = Regex("[^0-9a-fA-F]")
 
         private val ABYSS = AbyssExtractor()
@@ -79,16 +87,33 @@ class Ngefilm21Provider : MainAPI() {
     private suspend fun fetchDocument(url: String, headers: Map<String, String> = emptyMap()): Document {
         val host = hostOf(url)
         if (!isDead(host)) {
-            runCatching { app.get(url, headers = headers, timeout = 15_000L).document }.getOrNull()
-                ?.let { return it }
+            val doc = try {
+                val resp = app.get(url, headers = headers, timeout = 15_000L)
+                if (resp.code in 200..299) resp.document else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (doc != null) return doc
             markDead(host)
         }
         for (domain in domains) {
             val mirrorHost = hostOf(domain) ?: continue
             if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = url.replace(host ?: "", mirrorHost)
-            val doc = runCatching { app.get(mirrorUrl, headers = headers, timeout = 15_000L).document }
-                .getOrNull()
+            val mirrorUrl = when {
+                NGEFILM_HOST_REGEX.containsMatchIn(url) -> NGEFILM_HOST_REGEX.replaceFirst(url, domain)
+                !host.isNullOrEmpty() -> url.replaceFirst(host, mirrorHost)
+                else -> continue
+            }
+            val doc = try {
+                val resp = app.get(mirrorUrl, headers = headers, timeout = 15_000L)
+                if (resp.code in 200..299) resp.document else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (doc != null) {
                 mainUrl = domain
                 return doc
@@ -149,22 +174,35 @@ class Ngefilm21Provider : MainAPI() {
                         val document = fetchDocument(finalUrl)
                         val items = document.select("article.item-infinite").mapNotNull { it.toSearchResult() }
                         if (items.isNotEmpty()) HomePageList(title, items) else null
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {
                         null
                     }
                 }
             }.awaitAll().filterNotNull()
         }
-        return newHomePageResponse(homeItems, hasNext = true)
+        if (homeItems.isEmpty() && page == 1) {
+            throw ErrorLoadingException("Gagal memuat halaman utama NgeFilm21")
+        }
+        return newHomePageResponse(homeItems, hasNext = homeItems.isNotEmpty())
     }
 
     private fun Element.toSearchResult(): SearchResponse? {
         val title = this.selectFirst(".entry-title a")?.text() ?: return null
         val href = this.selectFirst(".entry-title a")?.attr("href") ?: return null
         val qualityText = this.selectFirst(".gmr-quality-item")?.text()?.trim() ?: "HD"
-        return newMovieSearchResponse(title, href, TvType.Movie) {
-            this.posterUrl = selectFirst(".content-thumbnail img")?.getImageAttr()
-            addQuality(qualityText)
+        val poster = selectFirst(".content-thumbnail img")?.getImageAttr()
+        return if (href.contains("/tv/")) {
+            newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
+                this.posterUrl = poster
+                addQuality(qualityText)
+            }
+        } else {
+            newMovieSearchResponse(title, href, TvType.Movie) {
+                this.posterUrl = poster
+                addQuality(qualityText)
+            }
         }
     }
 
@@ -184,7 +222,9 @@ class Ngefilm21Provider : MainAPI() {
             ?: document.selectFirst("meta[property='og:description']")?.attr("content")
         val yearText = document.selectFirst(".gmr-moviedata a[href*='year']")?.text()?.toIntOrNull()
         val ratingText = document.selectFirst("[itemprop='ratingValue']")?.text()?.trim()
-        val tagsList = document.select(".gmr-moviedata a[href*='genre']").map { it.text() }
+        val tagsList = document.select(".gmr-moviedata a[href*='Genre'], .gmr-moviedata a[href*='genre']")
+            .map { it.text() }
+            .distinct()
         val actorsList = document.select("[itemprop='actors'] a").map { it.text() }
         val trailerUrl = document.selectFirst("a.gmr-trailer-popup")?.attr("href")
 
@@ -197,8 +237,11 @@ class Ngefilm21Provider : MainAPI() {
                 val href = it.attr("href")
                 if (href.isBlank()) return@mapNotNull null
                 newEpisode(href) {
+                    val epText = it.text()
                     this.name = it.attr("title").removePrefix("Permalink ke ")
-                    this.episode = REGEX_EP_NUMBER.find(it.text())?.groupValues?.get(1)?.toIntOrNull()
+                    this.season = REGEX_SEASON_NUMBER.find(epText)?.groupValues?.get(1)?.toIntOrNull()
+                    this.episode = REGEX_EP_NUMBER.find(epText)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: REGEX_ANY_NUMBER.findAll(epText).lastOrNull()?.groupValues?.get(1)?.toIntOrNull()
                 }
             }
             return newTvSeriesLoadResponse(title, safeUrl, type, episodes) {
@@ -229,6 +272,28 @@ class Ngefilm21Provider : MainAPI() {
         if (!trailerUrl.isNullOrEmpty()) this.trailers.add(TrailerData(trailerUrl, null, false))
     }
 
+    private fun extractIframeEmbeds(doc: Document): List<String> {
+        return doc.select("iframe[src], iframe[data-litespeed-src], iframe[data-src]")
+            .mapNotNull { iframe ->
+                val raw = iframe.attr("data-litespeed-src")
+                    .ifBlank { iframe.attr("data-src") }
+                    .ifBlank { iframe.attr("src") }
+                    .trim()
+                when {
+                    raw.startsWith("//") -> "https:$raw"
+                    raw.startsWith("http://") || raw.startsWith("https://") -> raw
+                    else -> null
+                }
+            }
+            .filter { url ->
+                !url.contains("googletagmanager", ignoreCase = true) &&
+                    !url.contains("google.com", ignoreCase = true) &&
+                    !url.contains("youtube", ignoreCase = true) &&
+                    !url.contains("facebook", ignoreCase = true)
+            }
+            .distinct()
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -256,60 +321,90 @@ class Ngefilm21Provider : MainAPI() {
                 (2..6).forEach { n -> playerLinks.add("$safeData?player=$n") }
             }
 
-            var anyFound = false
-            coroutineScope {
-                playerLinks.map { playerUrl ->
+            val anyFound = AtomicBoolean(false)
+            val trackedCallback: (ExtractorLink) -> Unit = { link ->
+                anyFound.set(true)
+                callback.invoke(link)
+            }
+
+            val embedPairs = linkedMapOf<String, String>()
+            // Ekstrak Server 1 langsung dari document tanpa fetch ulang
+            extractIframeEmbeds(document).forEach { embedUrl ->
+                embedPairs.putIfAbsent(embedUrl, safeData)
+            }
+
+            val otherTabs = playerLinks.map { normalizeUrl(it) }.filter { it != safeData }.distinct()
+            val otherEmbeds = coroutineScope {
+                otherTabs.map { tabUrl ->
                     async {
                         try {
-                            val fixedUrl = normalizeUrl(playerUrl)
-                            val pageContent = app.get(
-                                fixedUrl,
+                            val resp = app.get(
+                                tabUrl,
                                 headers = mapOf("User-Agent" to UA_BROWSER, "Referer" to safeData),
                                 timeout = 12_000L
-                            ).text
-
-                            // RPM — handle first
-                            REGEX_RPM_ID.find(pageContent)?.let { match ->
-                                val id = match.groupValues[1].ifEmpty { match.groupValues[2] }
-                                if (id.isNotEmpty() && extractRpm(id, callback)) anyFound = true
+                            )
+                            if (resp.code in 200..299) {
+                                extractIframeEmbeds(resp.document).map { it to tabUrl }
+                            } else {
+                                emptyList()
                             }
-
-                            // Kumpulkan semua embed dari halaman, lalu route ke extractor.
-                            // Server aktif saat ini: RPM (S1), abyssplayer.com + subdomain
-                            // player./play. (S2), playmogo.com = DoodStream (S4 baru),
-                            // krakenfiles.com (film lama). Host lama sudah tidak dipakai situs.
-                            REGEX_EMBED_ALL.findAll(pageContent)
-                                .map { it.groupValues[1] }
-                                .filter { !it.contains("googletagmanager") && !it.contains("youtube") }
-                                .forEach { url ->
-                                    val ok = try {
-                                        when {
-                                            // Abyss harus dipanggil langsung: loadExtractor
-                                            // mencocokkan url.startsWith(mainUrl), sehingga
-                                            // subdomain player./play.abyssplayer.com tak cocok.
-                                            url.contains("abyss") -> runCatching {
-                                                ABYSS.getUrl(url, fixedUrl, subtitleCallback, callback)
-                                                true
-                                            }.getOrDefault(false)
-                                            url.contains("krakenfiles") -> extractKrakenManual(url, callback)
-                                            else -> loadExtractor(url, fixedUrl, subtitleCallback, callback)
-                                        }
-                                    } catch (_: Exception) { false }
-                                    if (ok) anyFound = true
-                                }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (_: Exception) {
-                            // Player URL failed — try remaining servers
+                            emptyList()
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
+            otherEmbeds.forEach { (embedUrl, tabUrl) ->
+                embedPairs.putIfAbsent(embedUrl, tabUrl)
+            }
+
+            coroutineScope {
+                embedPairs.entries.map { (embedUrl, refererUrl) ->
+                    async {
+                        try {
+                            when {
+                                embedUrl.contains("rpmlive.online", ignoreCase = true) -> {
+                                    val id = REGEX_RPM_ID.find(embedUrl)
+                                        ?.let { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+                                    if (!id.isNullOrEmpty()) {
+                                        extractRpm(id, trackedCallback, subtitleCallback)
+                                    }
+                                }
+                                embedUrl.contains("abyss", ignoreCase = true) -> {
+                                    ABYSS.getUrl(embedUrl, refererUrl, subtitleCallback, trackedCallback)
+                                }
+                                embedUrl.contains("krakenfiles", ignoreCase = true) -> {
+                                    extractKrakenManual(embedUrl, trackedCallback)
+                                }
+                                else -> {
+                                    loadExtractor(embedUrl, refererUrl, subtitleCallback, trackedCallback)
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Server gagal — lanjut ke server lain
                         }
                     }
                 }.awaitAll()
             }
-            anyFound
+            anyFound.get()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ErrorLoadingException) {
+            throw e
         } catch (e: Exception) {
             throw ErrorLoadingException(e.message ?: "Gagal memuat video")
         }
     }
 
-    private suspend fun extractRpm(id: String, callback: (ExtractorLink) -> Unit): Boolean {
+    private suspend fun extractRpm(
+        id: String,
+        callback: (ExtractorLink) -> Unit,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ): Boolean {
         return try {
             val headers = mapOf(
                 "Host" to RPM_PLAYER_DOMAIN,
@@ -320,35 +415,58 @@ class Ngefilm21Provider : MainAPI() {
             )
             val domain = mainUrl.removePrefix("https://").removePrefix("http://").removeSuffix("/")
             val videoApi = "https://$RPM_PLAYER_DOMAIN/api/v1/video?id=$id&w=1920&h=1080&r=$domain"
-            val encryptedRes = app.get(videoApi, headers = headers, timeout = 12_000L).text
-            val jsonStr = if (encryptedRes.isBlank()) return false
-            else if (encryptedRes.trim().startsWith("{")) encryptedRes else decryptAES(encryptedRes)
-            if (jsonStr.isBlank()) return false
-
-            var emitted = false
-            tryParseJson<RpmResponse>(jsonStr)?.let { data ->
-                data.source?.let { link ->
-                    callback.invoke(newExtractorLink("RPM Live", "RPM Live", link.cleanSlashes(), ExtractorLinkType.M3U8) {
-                        this.referer = "https://$RPM_PLAYER_DOMAIN/"
-                    })
-                    emitted = true
-                }
-                data.hlsVideoTiktok?.let { link ->
-                    callback.invoke(newExtractorLink("RPM Live (Backup)", "RPM Live (Backup)", "https://$RPM_PLAYER_DOMAIN${link.cleanSlashes()}", ExtractorLinkType.M3U8) {
-                        this.referer = "https://$RPM_PLAYER_DOMAIN/"
-                    })
-                    emitted = true
-                }
-                // HLS native ber-token di domain player (cfNative)
-                data.cfNative?.let { link ->
-                    callback.invoke(newExtractorLink("RPM Live (Cloudflare)", "RPM Live (Cloudflare)", link.cleanSlashes(), ExtractorLinkType.M3U8) {
-                        this.referer = "https://$RPM_PLAYER_DOMAIN/"
-                    })
-                    emitted = true
+            val apiResp = app.get(videoApi, headers = headers, timeout = 12_000L)
+            if (apiResp.code in 200..299) {
+                val encryptedRes = apiResp.text
+                val jsonStr = if (encryptedRes.isBlank()) ""
+                else if (encryptedRes.trim().startsWith("{")) encryptedRes else decryptAES(encryptedRes)
+                if (jsonStr.isNotBlank()) {
+                    var emitted = false
+                    tryParseJson<RpmResponse>(jsonStr)?.let { data ->
+                        data.source?.let { link ->
+                            callback.invoke(newExtractorLink("RPM Live", "RPM Live", link.cleanSlashes(), ExtractorLinkType.M3U8) {
+                                this.referer = "https://$RPM_PLAYER_DOMAIN/"
+                            })
+                            emitted = true
+                        }
+                        data.hlsVideoTiktok?.let { link ->
+                            callback.invoke(newExtractorLink("RPM Live (Backup)", "RPM Live (Backup)", "https://$RPM_PLAYER_DOMAIN${link.cleanSlashes()}", ExtractorLinkType.M3U8) {
+                                this.referer = "https://$RPM_PLAYER_DOMAIN/"
+                            })
+                            emitted = true
+                        }
+                        // HLS native ber-token di domain player (cfNative)
+                        data.cfNative?.let { link ->
+                            callback.invoke(newExtractorLink("RPM Live (Cloudflare)", "RPM Live (Cloudflare)", link.cleanSlashes(), ExtractorLinkType.M3U8) {
+                                this.referer = "https://$RPM_PLAYER_DOMAIN/"
+                            })
+                            emitted = true
+                        }
+                    }
+                    if (emitted) return true
                 }
             }
-            emitted
-        } catch (e: Exception) {
+
+            // Fallback endpoint baru RPM Live (/api/public/resolve?file1=<id>)
+            val resolveResp = app.get(
+                "https://$RPM_PLAYER_DOMAIN/api/public/resolve?file1=$id",
+                headers = mapOf(
+                    "User-Agent" to UA_BROWSER,
+                    "Referer" to "https://$RPM_PLAYER_DOMAIN/"
+                ),
+                timeout = 12_000L
+            )
+            if (resolveResp.code in 200..299) {
+                val resolved = tryParseJson<RpmResolveResponse>(resolveResp.text)?.url
+                if (!resolved.isNullOrBlank()) {
+                    loadExtractor(resolved, "https://$RPM_PLAYER_DOMAIN/", subtitleCallback, callback)
+                    return true
+                }
+            }
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             // RPM extractor failed — player might use a different server
             false
         }
@@ -356,7 +474,9 @@ class Ngefilm21Provider : MainAPI() {
 
     private suspend fun extractKrakenManual(url: String, callback: (ExtractorLink) -> Unit): Boolean {
         return try {
-            val text = app.get(url, headers = mapOf("User-Agent" to UA_BROWSER, "Referer" to mainUrl), timeout = 12_000L).text
+            val resp = app.get(url, headers = mapOf("User-Agent" to UA_BROWSER, "Referer" to mainUrl), timeout = 12_000L)
+            if (resp.code !in 200..299) return false
+            val text = resp.text
             val videoUrl = REGEX_KRAKEN_SOURCE.find(text)?.groupValues?.get(1)
                 ?: REGEX_KRAKEN_VIDEO.find(text)?.groupValues?.get(1)
             if (videoUrl == null) return false
@@ -365,6 +485,8 @@ class Ngefilm21Provider : MainAPI() {
                 this.headers = mapOf("User-Agent" to UA_BROWSER)
             })
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Krakenfiles extractor gagal — lewati
             false

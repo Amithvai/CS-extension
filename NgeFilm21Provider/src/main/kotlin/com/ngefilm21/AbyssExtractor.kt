@@ -11,6 +11,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -74,47 +75,59 @@ open class AbyssExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val page = app.get(url, referer = referer ?: mainUrl, timeout = 15_000L).text
-        val b64 = DATAS_REGEX.find(page)?.groupValues?.get(1) ?: return
+        try {
+            val response = app.get(url, referer = referer ?: mainUrl, timeout = 15_000L)
+            if (response.code !in 200..299) return
+            val page = response.text
+            val b64 = DATAS_REGEX.find(page)?.groupValues?.get(1) ?: return
 
-        val rawBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
-        val record = tryParseJson<AbyssData>(String(rawBytes, Charsets.ISO_8859_1)) ?: return
-        val slug = record.slug ?: return
-        val userId = record.userId ?: return
-        val md5Id = record.md5Id ?: return
-        val mediaB64 = record.media ?: return
+            val rawBytes = try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                return
+            }
+            val record = tryParseJson<AbyssData>(String(rawBytes, Charsets.ISO_8859_1)) ?: return
+            val slug = record.slug ?: return
+            val userId = record.userId ?: return
+            val md5Id = record.md5Id ?: return
+            val mediaB64 = record.media ?: return
 
-        val keyStr = "$userId:$slug:$md5Id"
-        val md5Hex = MessageDigest.getInstance("MD5").digest(keyStr.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+            val keyStr = "$userId:$slug:$md5Id"
+            val md5Hex = MessageDigest.getInstance("MD5").digest(keyStr.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
 
-        val mediaBytes = ByteArray(mediaB64.length) { mediaB64[it].code.toByte() }
+            val mediaBytes = ByteArray(mediaB64.length) { mediaB64[it].code.toByte() }
 
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            SecretKeySpec(md5Hex.toByteArray(Charsets.UTF_8), "AES"),
-            IvParameterSpec(md5Hex.substring(0, 16).toByteArray(Charsets.UTF_8))
-        )
-        val plain = cipher.doFinal(mediaBytes)
-        val root = tryParseJson<AbyssMediaRoot>(String(plain, Charsets.UTF_8)) ?: return
-        val mp4 = root.mp4 ?: return
-
-        val labelByRes = mp4.sources?.mapNotNull { s ->
-            val rid = s.resId ?: return@mapNotNull null
-            rid to (s.label ?: "unknown")
-        }?.toMap() ?: emptyMap()
-
-        mp4.fristDatas.orEmpty().forEach { fd ->
-            val link = fd.url ?: return@forEach
-            val label = labelByRes[fd.resId] ?: "${fd.resId ?: 0}p"
-            callback.invoke(
-                newExtractorLink(name, "$name $label", link, ExtractorLinkType.VIDEO) {
-                    this.quality = getQualityFromName(label)
-                    this.referer = PLAY_REFERER
-                    this.headers = mapOf("User-Agent" to UA)
-                }
+            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(md5Hex.toByteArray(Charsets.UTF_8), "AES"),
+                IvParameterSpec(md5Hex.substring(0, 16).toByteArray(Charsets.UTF_8))
             )
+            val plain = cipher.doFinal(mediaBytes)
+            val root = tryParseJson<AbyssMediaRoot>(String(plain, Charsets.UTF_8)) ?: return
+            val mp4 = root.mp4 ?: return
+
+            val labelByRes = mp4.sources?.mapNotNull { s ->
+                val rid = s.resId ?: return@mapNotNull null
+                rid to (s.label ?: "unknown")
+            }?.toMap() ?: emptyMap()
+
+            mp4.fristDatas.orEmpty().forEach { fd ->
+                val link = fd.url ?: return@forEach
+                val label = labelByRes[fd.resId] ?: "${fd.resId ?: 0}p"
+                callback.invoke(
+                    newExtractorLink(name, "$name $label", link, ExtractorLinkType.VIDEO) {
+                        this.quality = getQualityFromName(label)
+                        this.referer = PLAY_REFERER
+                        this.headers = mapOf("User-Agent" to UA)
+                    }
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Abyss extractor gagal — lewati
         }
     }
 }

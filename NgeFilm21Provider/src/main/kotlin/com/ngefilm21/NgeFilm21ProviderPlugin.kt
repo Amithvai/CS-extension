@@ -13,5 +13,12 @@ class Ngefilm21ProviderPlugin: Plugin() {
         registerExtractorAPI(AbyssPlayerExtractor())
         // playmogo.com — DoodStream baru (server 4)
         registerExtractorAPI(Playmogo())
+        // Host baru Server 1 / Server 3 / series
+        registerExtractorAPI(Morencius())
+        registerExtractorAPI(VidHidePre())
+        registerExtractorAPI(Callistanise())
+        registerExtractorAPI(Hgcloud())
+        registerExtractorAPI(Hglink())
+        registerExtractorAPI(GdPlayer())
     }
 }
