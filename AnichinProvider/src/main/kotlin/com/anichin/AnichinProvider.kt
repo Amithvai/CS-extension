@@ -84,10 +84,7 @@ class AnichinProvider : MainAPI() {
         /** Negative-cache domain yang gagal (DNS/403/timeout): skip selama 10 menit */
         private val deadDomains = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-        /** Cache hasil probe poster (wsrv/Photon) per URL asli — hindari GET berulang untuk URL yang sama */
-        private val posterProbeCache = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-        private val MOVIE_WORD_REGEX = Regex("\\bMovie\\b", RegexOption.IGNORE_CASE)
+ private val MOVIE_WORD_REGEX = Regex("\\bMovie\\b", RegexOption.IGNORE_CASE)
         private const val DEAD_TTL_MS = 10 * 60 * 1000L
 
         private fun isDead(host: String?): Boolean {
@@ -124,11 +121,23 @@ class AnichinProvider : MainAPI() {
         private val SITE_HEADERS = mapOf("User-Agent" to SITE_UA)
 
         /**
-         * Header untuk load gambar langsung dari host Anichin.
-         * CATATAN: host Anichin menolak (403) request tanpa UA dan juga menolak
-         * UA default OkHttp milik CloudStream. Karena itu gambar dialihkan lewat
-         * proxy Jetpack Photon (lihat toProxiedPoster); header ini hanya dipakai
-         * sebagai jalur alternatif bila proxy mati.
+         * Header WAJIB untuk memuat gambar langsung dari host Anichin.
+         *
+         * PERUBAHAN 2026-12 (gambar/banner tidak termuat): host Anichin kini
+         * menolak (403) gambar yang diminta tanpa UA browser ATAU tanpa
+         * Referer — keduanya harus hadir bersamaan (terverifikasi langsung:
+         * UA saja → 403, Referer saja → 403, UA+Referer → 200). Akibatnya
+         * proxy gambar publik (wsrv.nl/Photon) ikut gagal: fetcher upstream
+         * mereka tidak mengirim pasangan header itu sehingga origin membalas
+         * 403 dan proxy meneruskannya sebagai 404 ke aplikasi.
+         *
+         * Karena itu jalur utama sekarang URL ASLI + header ini lewat
+         * `posterHeaders` CloudStream (SearchResponse/LoadResponse memang
+         * mendukungnya). Untuk konteks tanpa API header — banner
+         * (backgroundPosterUrl tidak punya backgroundPosterHeaders) dan
+         * thumbnail episode (Episode tidak punya posterHeaders) — dipakai
+         * proxy DuckDuckGo yang fetcher upstream-nya lolos (lihat
+         * toDdgProxy).
          */
         private val POSTER_HEADERS = mapOf(
             "Referer" to "https://anichin.moe/",
@@ -230,7 +239,7 @@ class AnichinProvider : MainAPI() {
 
     /**
      * Normalisasi URL lama ke domain aktif — HANYA untuk keperluan navigasi
-     * halaman (load/loadLinks), bukan untuk gambar (lihat toProxiedPoster).
+     * halaman (load/loadLinks), bukan untuk gambar (lihat toDirectPoster).
      *
          * PENTING: hanya host yang ada di [KNOWN_HOSTS] yang diganti, dan hanya
          * bila target domain memang aktif. URL mirror lama dipetakan ke mainUrl
@@ -271,83 +280,45 @@ class AnichinProvider : MainAPI() {
     }
 
     /**
-     * Alihkan URL gambar Anichin lewat proxy gambar publik.
+     * URL poster langsung (asli), dipakai bersama `posterHeaders`
+     * ([POSTER_HEADERS]: UA browser + Referer) yang di-set pada
+     * SearchResponse/LoadResponse — pasangan header itu syarat lolos
+     * hotlink protection Anichin (terverifikasi 2026-12).
      *
-     * Kenapa WAJIB pakai proxy:
-     *  - host Anichin MEMBLOKIR UA default OkHttp milik CloudStream (403),
-     *    dan CloudStream tidak punya API untuk memaksa header pada image loader.
-     *
-     * PERUBAHAN 2026-10-23 (poster tidak muncul di halaman detail):
-     *  - i0.wp.com (Photon) bertele-tele untuk gambar anichin.moe: sering balas
-     *    400 "parameters not valid" walau gambarnya hidup (cold-cache / origin
-     *      block yang tidak konsisten). Poster catalog yang pakai photon polos
-     *    jadi kerap tidak muncul 1 dari 2 kali.
-     *  - Jadi proxy UTAMA sekarang wsrv.nl (images.weserv.nl) — stabil 200
-     *    untuk semua gambar yang dites. Photon tinggal cadangan.
-     *
-     * PENTING: host gambar TIDAK boleh dinormalisasi ke mainUrl. Setiap mirror
-     * menyimpan file di host-nya masing-masing — memaksa path anichin.id ke
-     * anichin.moe menghasilkan 301/400 (sudah diverifikasi). Jadi pakai host
-     * asli dari URL gambar apa adanya.
-     *
-     * Hanya gambar dari host Anichin yang diproksikan; host lain (mis. TMDB)
-     * dibiarkan apa adanya.
+     * Riwayat: sebelumnya gambar dialihkan lewat proxy wsrv.nl/Photon,
+     * tetapi kedua proxy itu kini balas 404 karena fetcher upstream mereka
+     * tidak mengirim UA+Referer sehingga origin membalas 403 — itulah sebab
+     * poster/banner tiba-tiba tidak termuat. URL langsung + posterHeaders
+     * adalah jalur resmi CloudStream dan tidak bergantung proxy pihak ketiga.
      */
-    private fun toProxiedPoster(url: String?): String? {
-        val value = url?.takeIf { it.isNotBlank() } ?: return null
-        val host = hostOf(value) ?: return value
-        if (host !in KNOWN_HOSTS) return value
-        // Pakai host asli gambar (jangan normalizeUrl) agar path tetap valid.
-        return "https://wsrv.nl/?url=${URLEncoder.encode(value, "UTF-8")}"
+    private fun toDirectPoster(url: String?): String? {
+        val value = url?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        // Host asli gambar dipakai apa adanya (jangan normalizeUrl — tiap
+        // mirror menyimpan file di host-nya masing-masing); absolutize()
+        // hanya menempelkan mainUrl untuk path relatif (og:image).
+        return absolutize(value)
     }
 
     /**
-     * Varian cadangan: proxy Jetpack Photon (i0.wp.com).
-     * Dipakai bila wsrv.nl sedang bermasalah.
-     * Format: https://i0.wp.com/<host>/<path>
+     * Varian lewat proxy DuckDuckGo — HANYA untuk konteks tanpa API header:
+     * banner `backgroundPosterUrl` (LoadResponse tidak punya
+     * backgroundPosterHeaders) dan thumbnail episode (`Episode` tidak punya
+     * posterHeaders). Fetcher upstream DDG terverifikasi lolos hotlink
+     * protection Anichin (200 untuk webp/jpg/png yang dites 2026-12).
      */
-    private fun toPhotonPoster(url: String?): String? {
-        val value = url?.takeIf { it.isNotBlank() } ?: return null
+    private fun toDdgProxy(url: String?): String? {
+        val value = absolutize(url?.trim()) ?: return null
         val host = hostOf(value) ?: return value
         if (host !in KNOWN_HOSTS) return value
-        val withoutScheme = value.removePrefix("https://").removePrefix("http://")
-        return "https://i0.wp.com/$withoutScheme"
+        return "https://external-content.duckduckgo.com/iu/?u=${URLEncoder.encode(value, "UTF-8")}&f=1&nofb=1"
     }
 
-    /**
-     * Pilih URL poster final: wsrv.nl dulu, Photon bila wsrv sedang bermasalah.
-     *
-     * Kedua proxy bisa lambat/404 sesaat, jadi masing-masing di-probe HEAD/GET
-     * ringan (timeout pendek) sebelum dipakai. Bila keduanya gagal, tetap
-     * kembalikan wsrv supaya ada kesempatan dirender (fallback terakhir).
-     */
-    private suspend fun resolvePoster(originalUrl: String?): String? {
-        val original = originalUrl?.takeIf { it.isNotBlank() } ?: return null
-        val host = hostOf(original) ?: return original
-        if (host !in KNOWN_HOSTS) return original
-
-        // Cache per URL asli: load() memanggil resolvePoster untuk poster dan
-        // background yang sering URL-nya sama — jangan probe dua kali.
-        posterProbeCache[original]?.let { return it }
-
-        val wsrv = toProxiedPoster(original) ?: return original
-        val photon = toPhotonPoster(original)
-
-        val wsrvOk = runCatching {
-            app.get(wsrv, timeout = 6_000L).isSuccessful
-        }.getOrDefault(false)
-        if (wsrvOk) {
-            posterProbeCache[original] = wsrv
-            return wsrv
-        }
-
-        val photonOk = photon != null && runCatching {
-            app.get(photon, timeout = 6_000L).isSuccessful
-        }.getOrDefault(false)
-        val result = photon?.takeIf { photonOk } ?: wsrv
-        posterProbeCache[original] = result
-        return result
-    }
+    // (resolvePoster lama dihapus — lihat catatan di bawah toDdgProxy.)
+    // resolvePoster (probe wsrv/Photon) dihapus 2026-12: kedua proxy kini
+    // balas 404 karena upstream mereka terblokir hotlink protection Anichin,
+    // dan probe GET penuh hanya memperlambat load(). Penggantinya:
+    // toDirectPoster + POSTER_HEADERS untuk poster yang punya API header,
+    // toDdgProxy untuk banner/thumbnail episode tanpa API header.
 
     private fun getStatus(status: String?): ShowStatus? {
         return when {
@@ -372,7 +343,7 @@ class AnichinProvider : MainAPI() {
         }
         if (title.isBlank() || href.isBlank()) return null
 
-        val poster = toProxiedPoster(selectFirst("img")?.getImageAttr())
+        val poster = toDirectPoster(selectFirst("img")?.getImageAttr())
         val episode = selectFirst(".epx")?.text()?.replace(NON_DIGIT_REGEX, "")?.toIntOrNull()
         // .typez di katalog selalu "Donghua" (termasuk kartu film), jadi film
         // juga dikenali dari kata "Movie" pada judul kartu.
@@ -382,8 +353,8 @@ class AnichinProvider : MainAPI() {
 
         return newAnimeSearchResponse(title, fixUrl(href), type) {
             posterUrl = poster
-            // Proxy Photon tidak butuh header; header tetap dipasang untuk
-            // jaga-jaga bila suatu saat proxy dinonaktifkan.
+            // URL langsung dari host Anichin — wajib UA+Referer (POSTER_HEADERS)
+            // agar tidak 403 hotlink protection.
             posterHeaders = POSTER_HEADERS
             addSub(episode)
         }
@@ -453,19 +424,21 @@ class AnichinProvider : MainAPI() {
         val document = fetchDocument(safeUrl)
         val title = document.selectFirst(".entry-title, h1.entry-title, .post-title h1, [itemprop*=name] h1")?.text()?.trim()
             ?: throw ErrorLoadingException("Title not found")
-        val poster = resolvePoster(
+        val poster = toDirectPoster(
             document.selectFirst(".thumb img, .bigcontent .thumb img")?.getImageAttr()
                 // og:image kini relatif ("/wp-content/…") — fallback ini juga wajib di-absolutize.
-                ?: document.selectFirst("meta[property=og:image]")?.attr("content")?.let { absolutize(it) }
+                ?: document.selectFirst("meta[property=og:image]")?.attr("content")
         )
         // Banner/background halaman detail: pakai poster yang sama bila tidak ada
         // gambar khusus (theme animestream tidak menyediakan fanart terpisah).
         // PERUBAHAN 2026-10-23: og:image anichin.moe sekarang path RELATIVE
         // ("/wp-content/...") — wajib di-absolutize, kalau tidak poster/banner
         // halaman detail tidak akan muncul.
-        val backgroundPoster = resolvePoster(
-            document.selectFirst("meta[property=og:image]")?.attr("content")?.let { absolutize(it) }
-        ) ?: poster
+        // Banner TIDAK punya API header (tidak ada backgroundPosterHeaders di
+        // LoadResponse) — lewat proxy DDG agar tetap termuat tanpa header.
+        val backgroundPoster = toDdgProxy(
+            document.selectFirst("meta[property=og:image]")?.attr("content")
+        ) ?: toDdgProxy(poster) ?: poster
         val description = document.selectFirst(".entry-content[itemprop=description]")?.text()?.trim()
             ?: document.selectFirst(".desc")?.text()?.trim()
         val tags = document.select(".genxed a").map { it.text() }
@@ -494,7 +467,8 @@ class AnichinProvider : MainAPI() {
             newEpisode(fixUrl(rawHref)) {
                 this.episode = number
                 this.name = name
-                this.posterUrl = poster
+                // Episode tidak punya posterHeaders — thumbnail lewat proxy DDG.
+                this.posterUrl = toDdgProxy(poster)
             }
         }.reversed()
 
