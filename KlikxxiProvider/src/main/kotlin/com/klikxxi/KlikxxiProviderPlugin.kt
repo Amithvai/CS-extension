@@ -3,8 +3,6 @@ package com.klikxxi
 import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
-import com.mwk.shared.extractors.Luluvid
-import com.mwk.shared.extractors.Veev
 
 @CloudstreamPlugin
 class KlikxxiProviderPlugin : Plugin() {

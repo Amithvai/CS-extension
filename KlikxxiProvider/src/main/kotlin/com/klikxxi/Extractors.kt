@@ -6,7 +6,6 @@ import com.lagradost.cloudstream3.extractors.LuluStream
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.M3u8Helper.Companion.generateM3u8
-import com.mwk.shared.extractors.StreamHG
 import java.net.URI
 import java.net.URLDecoder
 
@@ -98,6 +97,89 @@ class LuluVido : LuluStream() {
 class Lplaygo : LuluStream() {
     override val name = "Lplaygo"
     override val mainUrl = "https://lplaygo.com"
+}
+
+class Luluvid : LuluStream() {
+    override val name = "Luluvid"
+    override val mainUrl = "https://luluvid.com"
+}
+
+class Veev : LuluStream() {
+    override val name = "Veev"
+    override val mainUrl = "https://veev.to"
+}
+
+open class StreamHG : ExtractorApi() {
+    companion object {
+        private val M3U8_REGEX = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""")
+    }
+
+    override val name = "StreamHG"
+    override val mainUrl = "https://placeholder.com"
+    override val requiresReferer = true
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val embedUrl = getEmbedUrl(url)
+        if (embedUrl.isEmpty()) return
+
+        val response = runCatching {
+            app.get(embedUrl, referer = referer ?: mainUrl, timeout = 15_000L)
+        }.getOrNull()
+        if (response == null || !response.isSuccessful) return
+
+        val packed = getPacked(response.text)
+        val script = if (!packed.isNullOrEmpty()) {
+            val unpacked = getAndUnpack(response.text)
+            if (unpacked.contains("var links")) unpacked.substringAfter("var links") else unpacked
+        } else {
+            response.document.selectFirst("script:containsData(sources:)")?.data()
+        } ?: return
+
+        val actualReferer = referer ?: mainUrl
+        val headers = mapOf(
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "cross-site",
+            "Origin" to actualReferer,
+            "User-Agent" to USER_AGENT
+        )
+
+        M3U8_REGEX.findAll(script).forEach { match ->
+            val m3u8Url = match.value
+            if (!isValidStreamingUrl(m3u8Url)) return@forEach
+            generateM3u8(
+                name,
+                fixUrl(m3u8Url),
+                referer = actualReferer,
+                headers = headers
+            ).forEach(callback)
+        }
+    }
+
+    protected open fun getEmbedUrl(url: String): String = when {
+        url.contains("/d/") -> url.replace("/d/", "/v/")
+        url.contains("/download/") -> url.replace("/download/", "/v/")
+        url.contains("/file/") -> url.replace("/file/", "/v/")
+        url.contains("/f/") -> url.replace("/f/", "/v/")
+        else -> url
+    }
+
+    private fun isValidStreamingUrl(url: String): Boolean {
+        val queryStart = url.indexOf('?')
+        if (queryStart == -1) return true
+        val query = url.substring(queryStart)
+        if (query.startsWith("?=")) return false
+        val hasT = query.contains("?t=") || query.contains("&t=")
+        val hasS = query.contains("&s=")
+        val hasE = query.contains("&e=")
+        val hasF = query.contains("&f=")
+        return hasT && hasS && hasE && hasF
+    }
 }
 
 /**
