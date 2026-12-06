@@ -3,6 +3,7 @@ package com.otakudesu
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import com.lagradost.cloudstream3.utils.M3u8Helper.Companion.generateM3u8
+import kotlinx.coroutines.CancellationException
 
 /**
  * Player milik OtakuDesu sendiri di desustream.net / desustream.com.
@@ -19,6 +20,7 @@ open class DesuStreamPlayer : ExtractorApi() {
     private val videoUrlRegex = Regex("""videoURL\s*=\s*"(https?://[^"]+)""")
     private val sourceRegex = Regex("""<source[^>]+src="(https?://[^"]+)""")
     private val fileRegex = Regex("""file\s*:\s*"(https?://[^"]+)""")
+    private val iframeRegex = Regex("""<iframe[^>]+src="(https?://[^"]+)""")
     private val deadHostRegex = Regex("""archive\.org|xxx\.mp4""")
 
     override suspend fun getUrl(
@@ -27,12 +29,30 @@ open class DesuStreamPlayer : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val html = app.get(url, referer = referer ?: "https://otakudesu.blog/", timeout = 30_000L).text
+        val response = try {
+            app.get(url, referer = referer ?: "https://otakudesu.blog/", timeout = 30_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        if (response.code !in 200..299) return
+        val html = response.text
 
         val videoUrl = videoUrlRegex.find(html)?.groupValues?.get(1)
             ?: sourceRegex.find(html)?.groupValues?.get(1)
             ?: fileRegex.find(html)?.groupValues?.get(1)
-            ?: return
+
+        if (videoUrl == null) {
+            val iframeUrl = iframeRegex.find(html)?.groupValues?.get(1)
+                ?.replace("&amp;", "&")
+                ?: return
+            if (deadHostRegex.containsMatchIn(iframeUrl) || iframeUrl.contains("desustream.", ignoreCase = true)) {
+                return
+            }
+            loadExtractor(iframeUrl, url, subtitleCallback, callback)
+            return
+        }
 
         if (deadHostRegex.containsMatchIn(videoUrl)) return
 
@@ -73,7 +93,15 @@ class Filedon : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         val embedUrl = if ("/view/" in url) url.replaceFirst("/view/", "/embed/") else url
-        val document = app.get(embedUrl, referer = referer ?: "$mainUrl/", timeout = 30_000L).document
+        val response = try {
+            app.get(embedUrl, referer = referer ?: "$mainUrl/", timeout = 30_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        if (response.code !in 200..299) return
+        val document = response.document
         val json = document.selectFirst("#app")?.attr("data-page") ?: return
 
         val hlsUrl = hlsUrlRegex.find(json)?.groupValues?.get(1)?.replace("\\/", "/")
@@ -142,7 +170,15 @@ open class VidhidePacked : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val page = app.get(url, referer = referer ?: "$mainUrl/", timeout = 30_000L).text
+        val response = try {
+            app.get(url, referer = referer ?: "$mainUrl/", timeout = 30_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return
+        }
+        if (response.code !in 200..299) return
+        val page = response.text
         val packed = PACKED_REGEX.find(page) ?: return
         val unpacked = unpack(packed.groupValues[1], packed.groupValues[2].split('|'))
 
@@ -157,7 +193,7 @@ open class VidhidePacked : ExtractorApi() {
 
         callback.invoke(
             newExtractorLink(name, name, master, ExtractorLinkType.M3U8) {
-                this.referer = referer ?: "$mainUrl/"
+                this.referer = "$mainUrl/"
                 this.quality = quality
             }
         )

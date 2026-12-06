@@ -12,12 +12,16 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 class OtakudesuProvider : MainAPI() {
     override var mainUrl = "https://otakudesu.blog"
@@ -39,13 +43,17 @@ class OtakudesuProvider : MainAPI() {
             "Mega",       // mega.nz: tidak ada extractor di CloudStream
             "Otakufiles", // host mati
             "Viking",     // vikingfile.com: butuh Turnstile captcha
+            "Zippy",      // zippyshare: host mati permanen
+            "Racaty",     // racaty: host mati
+            "Hxfile",     // hxfile: host mati / tidak didukung
+            "MegaUp",     // megaup: butuh captcha / tidak didukung
         )
         private val NON_DIGIT_REGEX = Regex("\\D")
         private val YEAR_REGEX = Regex("\\d, (\\d*)")
         private val EPISODE_SLUG_REGEX = Regex("Episode\\s?(\\d+)")
         private val HTML_TAG_REGEX = Regex("<.*?>")
-        private val NONCE_ACTION_REGEX = Regex("""(?:data:\{|action:\s*")[^"]*"([a-f0-9]+)"""")
-        private val DATA_ACTION_REGEX = Regex("""data:\{action:"([^"]+)"""")
+        private val DATA_ACTION_REGEX = Regex("""data:\s*\{\s*action:\s*"([^"]+)"\s*\}""")
+        private val NONCE_ACTION_REGEX = Regex("""(?<!nonce[^}]{0,30},)action:\s*"([a-f0-9]+)"\s*\}""")
         private val EMBED_ACTION_REGEX = Regex("""nonce[^,]*,\s*action:\s*"([a-f0-9]+)"""")
         private val NONCE_ACTION2_REGEX = Regex("""nonce:[^,]+,action:"([^"]+)"""")
         private val QUALITY_PIXEL_REGEX = Regex("(\\d{3,4})[pP]")
@@ -72,7 +80,17 @@ class OtakudesuProvider : MainAPI() {
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val document = app.get(request.data + page, timeout = 15_000L).document
+        val response = try {
+            app.get(request.data + page, timeout = 15_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw ErrorLoadingException("Gagal memuat halaman: ${e.message}")
+        }
+        if (response.code !in 200..299) {
+            throw ErrorLoadingException("Gagal memuat halaman (HTTP ${response.code})")
+        }
+        val document = response.document
         val home = document.select("div.venz > ul > li").mapNotNull {
             it.toSearchResult()
         }
@@ -104,6 +122,8 @@ class OtakudesuProvider : MainAPI() {
                         this.posterUrl = posterUrl
                     }
                 }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emptyList()
         }
@@ -111,18 +131,28 @@ class OtakudesuProvider : MainAPI() {
 
 
     override suspend fun load(url: String): LoadResponse {
-        val document = app.get(url, timeout = 15_000L).document
+        val response = try {
+            app.get(url, timeout = 15_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw ErrorLoadingException("Gagal memuat detail anime: ${e.message}")
+        }
+        if (response.code !in 200..299) {
+            throw ErrorLoadingException("Gagal memuat detail anime (HTTP ${response.code})")
+        }
+        val document = response.document
         val infoRows = document.select("div.infozingle > p")
 
         val title = infoRows.firstOrNull { it.text().contains("Judul", true) }
-            ?.selectFirst("span")?.ownText()?.replace(":", "")?.trim()
+            ?.selectFirst("span")?.ownText()?.trim()?.removePrefix(":")?.trim()
             ?: "Unknown Title"
         val poster = document.selectFirst("div.fotoanime > img")?.attr("src")
         val tags = infoRows.firstOrNull { it.text().contains("Genre", true) }
             ?.select("span > a")?.map { it.text() } ?: emptyList()
         val type = getType(
             infoRows.firstOrNull { it.text().contains("Tipe", true) }
-                ?.selectFirst("span")?.ownText()?.replace(":", "")?.trim() ?: "tv"
+                ?.selectFirst("span")?.ownText()?.trim()?.removePrefix(":")?.trim() ?: "tv"
         )
 
         val year = YEAR_REGEX.find(
@@ -131,43 +161,57 @@ class OtakudesuProvider : MainAPI() {
         )?.groupValues?.get(1)?.toIntOrNull()
         val status = getStatus(
             infoRows.firstOrNull { it.text().contains("Status", true) }
-                ?.selectFirst("span")?.ownText()?.replace(":", "")?.trim() ?: "Completed"
+                ?.selectFirst("span")?.ownText()?.trim()?.removePrefix(":")?.trim() ?: "Completed"
         )
         val description = document.select("div.sinopc > p").text()
 
         // Optimasi kecepatan: metadata tracker (APIHolder + api.ani.zip) bersifat
         // opsional (hanya untuk judul EN/JP, poster HD, sinopsis per-episode).
-        // Jalankan paralel dengan timeout pendek agar tidak memblokir tampilnya
+        // Jalankan dengan timeout pendek agar tidak memblokir tampilnya
         // poster/plot utama dari Otakudesu sendiri.
-        val tracker = coroutineScope {
-            val trackerDeferred = async {
-                runCatching {
-                    APIHolder.getTracker(listOf(title), TrackerType.getTypes(type), year, true)
-                }.getOrNull()
-            }
-            runCatching { trackerDeferred.await() }.getOrNull()
-        }
-        val malId = tracker?.malId
-
         var animeMetaData: MetaAnimeData? = null
         var kitsuid: String? = null
-
-        if (malId != null) {
-            val syncMetaData = runCatching {
-                app.get("https://api.ani.zip/mappings?mal_id=$malId", timeout = 8_000L).text
-            }.getOrNull()
-            if (syncMetaData != null) {
-                animeMetaData = tryParseJson<MetaAnimeData>(syncMetaData)
-                kitsuid = animeMetaData?.mappings?.kitsuId
+        val tracker = withTimeoutOrNull(8_000L) {
+            coroutineScope {
+                val trackerDeferred = async {
+                    try {
+                        APIHolder.getTracker(listOf(title), TrackerType.getTypes(type), year, true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val t = trackerDeferred.await()
+                val mId = t?.malId
+                if (mId != null) {
+                    val syncMetaData = try {
+                        app.get("https://api.ani.zip/mappings?mal_id=$mId", timeout = 6_000L).text
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (syncMetaData != null) {
+                        animeMetaData = tryParseJson<MetaAnimeData>(syncMetaData)
+                        kitsuid = animeMetaData?.mappings?.kitsuId
+                    }
+                }
+                t
             }
         }
+        val malId = tracker?.malId
 
         // Poster utama: prioritaskan poster Otakudesu (sudah tersedia & cepat),
         // tracker hanya dipakai bila poster lokal tidak ada.
         val backgroundposter = animeMetaData?.images?.find { it.coverType == "Fanart" }?.url ?: tracker?.cover
 
         val episodeLists = document.select("div.episodelist")
-        val episodesContainer = episodeLists.getOrNull(1) ?: episodeLists.firstOrNull()
+        val episodesContainer = episodeLists.firstOrNull { el ->
+            el.selectFirst("span.monktit")?.text()?.contains("Episode List", ignoreCase = true) == true
+        } ?: episodeLists.firstOrNull { el ->
+            el.select("ul > li > a").any { it.attr("href").contains("/episode/", ignoreCase = true) }
+        } ?: episodeLists.getOrNull(1) ?: episodeLists.firstOrNull()
         val episodes = episodesContainer?.select("ul > li")?.amap { element ->
             val name = element.selectFirst("a")?.text() ?: return@amap null
             val epRegex = EPISODE_SLUG_REGEX
@@ -224,7 +268,7 @@ class OtakudesuProvider : MainAPI() {
             description
         }
 
-        return newAnimeLoadResponse(title, url, TvType.Anime) {
+        return newAnimeLoadResponse(title, url, type) {
             this.engName = animeMetaData?.titles?.get("en") ?: title
             this.japName = animeMetaData?.titles?.get("ja") ?: animeMetaData?.titles?.get("x-jat")
             // Poster: pakai poster Otakudesu (host lokal, cepat). Tracker image hanya
@@ -260,8 +304,23 @@ class OtakudesuProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val response = try {
+            app.get(data, timeout = 15_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw ErrorLoadingException("Gagal memuat video")
+        }
+        if (response.code !in 200..299) {
+            throw ErrorLoadingException("Gagal memuat video (HTTP ${response.code})")
+        }
+        val document = response.document
 
-        val document = runCatching { app.get(data, timeout = 15_000L).document }.getOrNull() ?: throw ErrorLoadingException("Gagal memuat video")
+        val found = AtomicBoolean(false)
+        val wrappedCallback: (ExtractorLink) -> Unit = { link ->
+            found.set(true)
+            callback(link)
+        }
 
         runAllAsync(
             {
@@ -270,16 +329,29 @@ class OtakudesuProvider : MainAPI() {
                     ?: document.select("script:containsData(admin-ajax)").lastOrNull()?.data()
                     ?: ""
 
-                val nonceAction = NONCE_ACTION_REGEX.find(scriptData)
-                    ?.groupValues?.getOrNull(1)
-                    ?: DATA_ACTION_REGEX.find(scriptData)?.groupValues?.getOrNull(1)
                 val embedAction = EMBED_ACTION_REGEX.find(scriptData)
                     ?.groupValues?.getOrNull(1)
                     ?: NONCE_ACTION2_REGEX.find(scriptData)?.groupValues?.getOrNull(1)
+                val nonceAction = DATA_ACTION_REGEX.find(scriptData)?.groupValues?.getOrNull(1)
+                    ?: NONCE_ACTION_REGEX.find(scriptData)?.groupValues?.getOrNull(1)
+                        ?.takeIf { it != embedAction }
 
                 if (nonceAction != null && embedAction != null) {
-                    val nonce = app.post("$mainUrl/wp-admin/admin-ajax.php", data = mapOf("action" to nonceAction), timeout = 15_000L)
-                        .text.let { tryParseJson<ResponseData>(it) }?.data ?: return@runAllAsync
+                    val nonceResp = try {
+                        app.post(
+                            "$mainUrl/wp-admin/admin-ajax.php",
+                            data = mapOf("action" to nonceAction),
+                            referer = data,
+                            timeout = 15_000L
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val nonce = nonceResp?.takeIf { it.code in 200..299 }?.text
+                        ?.let { tryParseJson<ResponseData>(it) }?.data
+                        ?: return@runAllAsync
 
                     document.select("div.mirrorstream > ul > li").amap { li ->
                         // mega.nz tidak punya extractor di CloudStream — skip sebelum AJAX
@@ -290,31 +362,44 @@ class OtakudesuProvider : MainAPI() {
                             val decodedData = runCatching { base64Decode(dataContent) }.getOrNull() ?: return@amap null
                             val res = tryParseJson<ResponseSources>(decodedData) ?: return@amap null
 
-                            val embedData = app.post(
-                                "${mainUrl}/wp-admin/admin-ajax.php", data = mapOf(
-                                    "id" to res.id,
-                                    "i" to res.i,
-                                    "q" to res.q,
-                                    "nonce" to nonce,
-                                    "action" to embedAction
-                                ),
-                                timeout = 15_000L
-                            ).text.let { tryParseJson<ResponseData>(it) }?.data ?: return@amap null
+                            val embedResp = try {
+                                app.post(
+                                    "${mainUrl}/wp-admin/admin-ajax.php",
+                                    data = mapOf(
+                                        "id" to res.id,
+                                        "i" to res.i,
+                                        "q" to res.q,
+                                        "nonce" to nonce,
+                                        "action" to embedAction
+                                    ),
+                                    referer = data,
+                                    timeout = 15_000L
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                            val embedData = embedResp?.takeIf { it.code in 200..299 }?.text
+                                ?.let { tryParseJson<ResponseData>(it) }?.data
+                                ?: return@amap null
 
                             val decodedEmbed = runCatching { base64Decode(embedData) }.getOrNull() ?: return@amap null
                             val sources = Jsoup.parse(decodedEmbed).select("iframe").attr("src")
-
-                            loadCustomExtractor(sources, data, subtitleCallback, callback, getQuality(res.q))
+                            if (sources.isNotBlank()) {
+                                loadCustomExtractor(sources, data, subtitleCallback, wrappedCallback, getQuality(res.q))
+                            }
                         }
                     }
                 }
-
+            },
+            {
                 // Current episodes can expose the first player directly while the
                 // mirror list is loaded asynchronously. Keep that player usable.
                 document.select("#embed_holder iframe, .player-embed iframe, iframe[src]")
                     .mapNotNull { it.attr("abs:src").takeIf(String::isNotBlank) }
                     .distinct()
-                    .amap { source -> loadCustomExtractor(source, data, subtitleCallback, callback) }
+                    .amap { source -> loadCustomExtractor(source, data, subtitleCallback, wrappedCallback) }
             },
             {
                 document.select("div.download li").map { ele ->
@@ -322,17 +407,17 @@ class OtakudesuProvider : MainAPI() {
                     ele.select("a").map {
                         it.attr("href") to it.text()
                     }.filter {
-                        // Blacklist dicek berdasarkan NAMA link (Mega/Viking/Otakufiles),
+                        // Blacklist dicek berdasarkan NAMA link (Mega/Viking/Otakufiles/dll),
                         // bukan URL — link ter-proteksi link.desustream.com tidak mengandung nama host.
                         !inBlacklist(it.second) && quality != Qualities.P360.value
                     }.amap {
                         // link.desustream.com & desudrive.com me-redirect (302) ke host final
-                        val link = runCatching { app.get(it.first, referer = "$mainUrl/", timeout = 15_000L).url }.getOrNull() ?: return@amap null
+                        val link = resolveRedirectUrl(it.first, "$mainUrl/") ?: return@amap null
                         loadCustomExtractor(
                             link,
                             data,
                             subtitleCallback,
-                            callback,
+                            wrappedCallback,
                             quality
                         )
                     }
@@ -340,7 +425,27 @@ class OtakudesuProvider : MainAPI() {
             }
         )
 
-        return true
+        return found.get()
+    }
+
+    private suspend fun resolveRedirectUrl(url: String, referer: String): String? {
+        var currentUrl = url
+        repeat(5) {
+            val response = try {
+                app.get(currentUrl, referer = referer, allowRedirects = false, timeout = 15_000L)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return null
+            }
+            if (response.code in 300..399) {
+                val location = response.headers["Location"] ?: response.headers["location"] ?: return null
+                currentUrl = runCatching { URI(currentUrl).resolve(location).toString() }.getOrElse { return null }
+            } else {
+                return if (response.code in 200..299) currentUrl else null
+            }
+        }
+        return currentUrl
     }
 
     private suspend fun loadCustomExtractor(
@@ -350,22 +455,28 @@ class OtakudesuProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit,
         quality: Int = Qualities.Unknown.value,
     ) {
+        if (quality == Qualities.Unknown.value) {
+            loadExtractor(url, referer, subtitleCallback, callback)
+            return
+        }
+        val collected = CopyOnWriteArrayList<ExtractorLink>()
         loadExtractor(url, referer, subtitleCallback) { link ->
-            runBlocking {
-                callback(
-                    newExtractorLink(
-                        link.name,
-                        link.name,
-                        link.url,
-                        link.type
-                    ) {
-                        this.referer = link.referer
-                        this.quality = quality
-                        this.headers = link.headers
-                        this.extractorData = link.extractorData
-                    }
-                )
-            }
+            collected.add(link)
+        }
+        for (link in collected) {
+            callback(
+                newExtractorLink(
+                    link.name,
+                    link.name,
+                    link.url,
+                    link.type
+                ) {
+                    this.referer = link.referer
+                    this.quality = if (quality != Qualities.Unknown.value) quality else link.quality
+                    this.headers = link.headers
+                    this.extractorData = link.extractorData
+                }
+            )
         }
     }
 
