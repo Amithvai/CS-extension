@@ -204,10 +204,10 @@
   },
   {
     "iconUrl": "https://www.google.com/s2/favicons?domain=onetouchtv.xyz/&sz=%size%",
-    "fileHash": "sha256-1431f5034f398201a59575cfe100f5b48d99ff6dcc0ddcc9f2aa4ce6aff3e29d",
+    "fileHash": "sha256-e997fa7d802479eb049a94886fb59958b6765ddea2df10ca64bd41534ce03b45",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 48216,
+    "fileSize": 52914,
     "status": 1,
     "language": "id",
     "authors": [
@@ -219,7 +219,7 @@
       "TvSeries",
       "Movie"
     ],
-    "version": 17,
+    "version": 18,
     "internalName": "OneTouchTVProvider",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/OneTouchTVProvider.cs3",
     "name": "OneTouchTVProvider"
