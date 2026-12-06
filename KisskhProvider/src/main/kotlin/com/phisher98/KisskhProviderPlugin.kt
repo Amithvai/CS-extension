@@ -8,5 +8,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class KisskhProviderPlugin: Plugin() {
     override fun load(context: Context) {
         registerMainAPI(KisskhProvider())
+        registerExtractorAPI(DoodYt())
+        registerExtractorAPI(AwishPro())
     }
 }

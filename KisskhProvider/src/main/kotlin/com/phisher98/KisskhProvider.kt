@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.INFER_TYPE
-import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
@@ -17,8 +16,10 @@ import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.ArrayList
+import java.util.concurrent.ConcurrentHashMap
 
 class KisskhProvider : MainAPI() {
     companion object {
@@ -28,17 +29,8 @@ class KisskhProvider : MainAPI() {
         private const val KEY_TIMEOUT = 12_000L
         private const val KEY_FETCH_RETRIES = 2
         private const val API_VERSION = "2.8.10"
-        private val KEY_CACHE = mutableMapOf<String, String>()
+        private val KEY_CACHE = ConcurrentHashMap<String, String>()
         private val NON_ALPHANUM_REGEX = Regex("[^a-zA-Z0-9]")
-        private val HTTP_STATUS_REGEX = Regex("""(?:\(|HTTP\s+)(\d{3})\b""")
-
-        private fun httpErrorCode(e: Throwable): Int? =
-            HTTP_STATUS_REGEX.find(e.message ?: "")?.groupValues?.get(1)?.toIntOrNull()
-
-        /** 4xx = penolakan per-request (mis. "Legal Issues!" untuk judul tertentu).
-         *  Bukan indikator domain mati, jangan masuk negative cache. */
-        private fun isClientError(e: Throwable): Boolean =
-            httpErrorCode(e)?.let { it in 400..499 } ?: false
 
         /** Domain mirror Kisskh, urutan prioritas (semua sinkron, verifikasi 2026-10).
          *  kisskh.is = domain resmi baru (pengumuman Facebook KissKH, pindah dari kisskh.nl) */
@@ -85,43 +77,84 @@ class KisskhProvider : MainAPI() {
     /** Fetch teks dengan fallback multi-domain + negative cache.
      *  Error 4xx (mis. HTTP 400 "Legal Issues!") adalah penolakan per-judul/per-request:
      *  jangan menandai domain mati, karena itu akan melumpuhkan seluruh provider. */
-    private suspend fun fetchApiText(url: String, referer: String? = null): String {
+    private suspend fun fetchApiText(
+        url: String,
+        referer: String? = null,
+        allowEmpty: Boolean = false
+    ): String {
         val host = hostOf(url)
-        var clientError: Exception? = null
         var lastError: Exception? = null
 
         if (host == null || !isDead(host)) {
             try {
-                val text = app.get(url, referer = referer, timeout = API_TIMEOUT).text
-                // Respons kosong (mis. endpoint Sub tanpa subtitle) bukan tanda domain mati.
-                if (text.isNotBlank()) return text
+                val response = app.get(url, referer = referer, timeout = API_TIMEOUT)
+                val code = response.code
+                val text = response.text
+                if (code in 400..499) {
+                    throw ErrorLoadingException(
+                        "Kisskh menolak permintaan (HTTP $code): ${text.take(200).ifBlank { "Client Error" }}"
+                    )
+                }
+                if (code in 200..299) {
+                    if (text.isNotBlank()) return text
+                    if (allowEmpty) return ""
+                } else {
+                    if (host != null) markDead(host)
+                    lastError = Exception("HTTP $code")
+                }
+            } catch (e: ErrorLoadingException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e
-                if (isClientError(e)) clientError = e else if (host != null) markDead(host)
+                if (host != null) markDead(host)
             }
         }
 
         for (domain in domains) {
             val mirrorHost = hostOf(domain) ?: continue
             if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = if (host != null) url.replace(host, mirrorHost) else url
+            val mirrorUrl = if (host != null) {
+                url.replace("https://$host", domain).replace("http://$host", domain)
+            } else {
+                url
+            }
+            val mirrorReferer = if (referer != null && host != null) {
+                referer.replace("https://$host", domain).replace("http://$host", domain)
+            } else {
+                referer
+            }
             try {
-                val text = app.get(mirrorUrl, referer = referer, timeout = API_TIMEOUT).text
-                if (text.isNotBlank()) {
-                    mainUrl = domain
-                    return text
+                val response = app.get(mirrorUrl, referer = mirrorReferer, timeout = API_TIMEOUT)
+                val code = response.code
+                val text = response.text
+                if (code in 400..499) {
+                    throw ErrorLoadingException(
+                        "Kisskh menolak permintaan (HTTP $code): ${text.take(200).ifBlank { "Client Error" }}"
+                    )
                 }
+                if (code in 200..299) {
+                    if (text.isNotBlank()) {
+                        mainUrl = domain
+                        return text
+                    }
+                    if (allowEmpty) {
+                        mainUrl = domain
+                        return ""
+                    }
+                } else {
+                    markDead(mirrorHost)
+                    lastError = Exception("HTTP $code")
+                }
+            } catch (e: ErrorLoadingException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e
-                if (isClientError(e)) clientError = e else markDead(mirrorHost)
+                markDead(mirrorHost)
             }
         }
 
         throw ErrorLoadingException(
-            if (clientError != null)
-                "Kisskh menolak permintaan (HTTP ${httpErrorCode(clientError)}): ${clientError.message}"
-            else
-                "Semua domain Kisskh tidak dapat diakses: ${lastError?.message ?: "respons kosong"}"
+            "Semua domain Kisskh tidak dapat diakses: ${lastError?.message ?: "respons kosong"}"
         )
     }
 
@@ -169,10 +202,10 @@ class KisskhProvider : MainAPI() {
     }
 
     private fun Media.toSearchResponse(): SearchResponse? {
-
+        val safeTitle = title ?: return null
         return newAnimeSearchResponse(
-            title ?: return null,
-            "$title/$id",
+            safeTitle,
+            "${getTitle(safeTitle)}/$id",
             TvType.TvSeries,
         ) {
             this.posterUrl = thumbnail
@@ -205,12 +238,18 @@ class KisskhProvider : MainAPI() {
         ).let { tryParseJson<MediaDetail>(it) }
             ?: throw ErrorLoadingException("Invalid JSON response")
 
-        val episodes = res.episodes?.map { eps ->
+        val rawEpisodes = res.episodes
+        if (rawEpisodes.isNullOrEmpty()) throw ErrorLoadingException("No episodes found")
+
+        val episodes = rawEpisodes.map { eps ->
             val number = eps.number?.toInt()
             newEpisode(Data(res.title, number, res.id, eps.id).toJson()) {
                 this.episode = number
+                if (eps.number != null && eps.number % 1.0 != 0.0) {
+                    this.name = "Episode ${eps.number}"
+                }
             }
-        } ?: throw ErrorLoadingException("No episodes found")
+        }
 
         return newTvSeriesLoadResponse(
             res.title ?: return null,
@@ -226,7 +265,7 @@ class KisskhProvider : MainAPI() {
             this.posterUrl = res.thumbnail
             this.year = res.releaseDate?.split("-")?.first()?.toIntOrNull()
             this.plot = res.description
-            this.tags = listOf("${res.country}", "${res.status}", "${res.type}")
+            this.tags = listOfNotNull(res.country, res.status, res.type).filter { it.isNotBlank() }
             this.showStatus = when (res.status) {
                 "Completed" -> ShowStatus.Completed
                 "Ongoing" -> ShowStatus.Ongoing
@@ -265,9 +304,11 @@ class KisskhProvider : MainAPI() {
         }
     }
 
-    private suspend fun fetchKey(apiUrl: String): String {
-        val cached = KEY_CACHE[apiUrl]
-        if (cached != null) return cached
+    private suspend fun fetchKey(apiUrl: String, forceRefresh: Boolean = false): String {
+        if (!forceRefresh) {
+            val cached = KEY_CACHE[apiUrl]
+            if (cached != null) return cached
+        }
 
         var lastException: Exception? = null
         repeat(KEY_FETCH_RETRIES) { attempt ->
@@ -303,9 +344,10 @@ class KisskhProvider : MainAPI() {
         val loadData = tryParseJson<Data>(data) ?: throw ErrorLoadingException("Gagal memuat data")
 
         return coroutineScope {
+            val videoKeyUrl = "$KEY_FETCH_API${loadData.epsId}&version=$API_VERSION"
             // Kedua key diambil bersamaan (async sebelum await), bukan berurutan.
             val videoKeyDeferred = async {
-                fetchKey("$KEY_FETCH_API${loadData.epsId}&version=$API_VERSION")
+                fetchKey(videoKeyUrl)
             }
             // Subtitle key opsional: kegagalannya tidak boleh memblokir pemutaran.
             val subKeyDeferred = async {
@@ -318,18 +360,18 @@ class KisskhProvider : MainAPI() {
                 callback.invoke(link)
             }
 
-            val emitSource: suspend (String?) -> Unit = { link ->
+            val emitSource: suspend (String?, String) -> Unit = { link, sourceLabel ->
                 if (!link.isNullOrBlank()) {
                     safeApiCall {
                         when {
-                            // Type 2 = widget countdown untuk episode yang belum tayang, bukan video.
+                            // Widget countdown untuk episode yang belum tayang, bukan video.
                             link.contains("tickcounter.com", true) -> Unit
                             link.contains(".m3u8", true) || link.contains(".mp4", true) -> {
                                 val isHls = link.contains(".m3u8", true)
                                 linkCallback(
                                     newExtractorLink(
-                                        this@KisskhProvider.name,
-                                        this@KisskhProvider.name,
+                                        sourceLabel,
+                                        sourceLabel,
                                         fixUrl(link),
                                         INFER_TYPE
                                     ) {
@@ -342,30 +384,42 @@ class KisskhProvider : MainAPI() {
                                     }
                                 )
                             }
-                            // Kirim URL utuh: format ThirdParty sekarang memuat parameter
-                            // `caption_1=https://...` yang dulu terpotong oleh substringBefore("=http").
-                            else -> loadExtractor(link, "$mainUrl/", subtitleCallback, linkCallback)
+                            else -> {
+                                extractQuerySubtitle(link, subtitleCallback)
+                                val cleanLink = link.substringBefore("?")
+                                loadExtractor(cleanLink, "$mainUrl/", subtitleCallback, linkCallback)
+                            }
                         }
                     }
                 }
             }
 
             val videoKey = videoKeyDeferred.await()
-            val episodeUrl = "$mainUrl/api/DramaList/Episode/${loadData.epsId}.png?err=false&ts=&time=&kkey=$videoKey"
             val episodeReferer = "$mainUrl/Drama/${getTitle(loadData.title ?: "")}/Episode-${loadData.eps}?id=${loadData.id}&ep=${loadData.epsId}&page=0&pageSize=100"
-
-            val source = runCatching { fetchApiText(episodeUrl, referer = episodeReferer) }
-                .getOrNull()
-                ?.let { tryParseJson<Sources>(it) }
-
-            if (source != null) {
-                // Type 2 menandakan episode terkunci: Video berisi countdown, lewati.
-                if (source.type != 2) {
-                    emitSource(source.video)
-                    emitSource(source.videoTmp)
+            val episodeJson = try {
+                fetchApiText(
+                    "$mainUrl/api/DramaList/Episode/${loadData.epsId}.png?err=false&ts=&time=&kkey=$videoKey",
+                    referer = episodeReferer
+                )
+            } catch (e: ErrorLoadingException) {
+                if (e.message?.contains("HTTP 403") == true) {
+                    val freshKey = fetchKey(videoKeyUrl, forceRefresh = true)
+                    fetchApiText(
+                        "$mainUrl/api/DramaList/Episode/${loadData.epsId}.png?err=false&ts=&time=&kkey=$freshKey",
+                        referer = episodeReferer
+                    )
+                } else {
+                    throw e
                 }
-                emitSource(source.thirdParty)
             }
+
+            val source = tryParseJson<Sources>(episodeJson)
+                ?: throw ErrorLoadingException("Invalid JSON response")
+
+            emitSource(source.video, this@KisskhProvider.name)
+            emitSource(source.videoTmp, this@KisskhProvider.name)
+            emitSource(source.dataSaver, "${this@KisskhProvider.name} (Data Saver)")
+            emitSource(source.thirdParty, this@KisskhProvider.name)
 
             // Subtitle opsional — jangan gagalkan pemutaran bila subKey null
             subKeyDeferred.await()?.let { subKey ->
@@ -377,17 +431,40 @@ class KisskhProvider : MainAPI() {
         }
     }
 
+    private suspend fun extractQuerySubtitle(url: String, subtitleCallback: (SubtitleFile) -> Unit) {
+        val query = url.substringAfter("?", "")
+        if (query.isEmpty()) return
+        val params = query.split("&").mapNotNull { part ->
+            val eq = part.indexOf('=')
+            if (eq <= 0) return@mapNotNull null
+            val k = part.substring(0, eq)
+            val v = runCatching { URLDecoder.decode(part.substring(eq + 1), "UTF-8") }.getOrNull()
+                ?: part.substring(eq + 1)
+            k to v
+        }.toMap()
+        val rawSub = params["caption_1"] ?: params["c1_file"] ?: return
+        val subPath = rawSub.substringBefore("?").lowercase()
+        if (subPath.endsWith(".vtt") || subPath.endsWith(".srt")) {
+            val label = params["sub_1"] ?: params["c1_label"] ?: "English"
+            subtitleCallback.invoke(newSubtitleFile(label, rawSub))
+        }
+    }
+
     private suspend fun processSubtitles(subKey: String, epsId: Int?, subtitleCallback: (SubtitleFile) -> Unit) {
-        fetchApiText("$mainUrl/api/Sub/$epsId?kkey=$subKey").let { res ->
-            tryParseJson<List<Subtitle>>(res)?.forEach { sub ->
-                val src = sub.src ?: return@forEach
-                subtitleCallback.invoke(
-                    newSubtitleFile(
-                        getLanguage(sub),
-                        src
-                    )
+        val res = fetchApiText(
+            "$mainUrl/api/Sub/$epsId?kkey=$subKey",
+            referer = "$mainUrl/",
+            allowEmpty = true
+        )
+        if (res.isBlank()) return
+        tryParseJson<List<Subtitle>>(res)?.forEach { sub ->
+            val src = sub.src ?: return@forEach
+            subtitleCallback.invoke(
+                newSubtitleFile(
+                    getLanguage(sub),
+                    src
                 )
-            }
+            )
         }
     }
 // SubDecryptor Code from Thanks to https://github.com/Kohi-den/extensions-source/blob/515590ecfec6af2b915d23508266536f7f5a3ab8/src/en/kisskh/src/eu/kanade/tachiyomi/animeextension/en/kisskh/SubDecryptor.kt
@@ -401,14 +478,16 @@ class KisskhProvider : MainAPI() {
                 if (response.request.url.toString().contains(".txt")) {
                     val contentType = response.body.contentType()
                     val responseBody = response.body.string()
-                    val chunks = responseBody.split(CHUNK_REGEX1)
+                    val normalizedBody = responseBody.replace("\r\n", "\n").replace("\r", "\n")
+                    val chunks = normalizedBody.split(CHUNK_REGEX1)
                         .filter(String::isNotBlank)
                         .map(String::trim)
-                    val decrypted = chunks.mapIndexed { index, chunk ->
+                    val decrypted = chunks.mapIndexedNotNull { index, chunk ->
                         val parts = chunk.split("\n")
+                        val timeLine = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
                         val text = parts.drop(1)
-                        val d = text.map { decrypt(it) }.joinToString("\n")
-                        arrayOf<Any>(index + 1, parts.first(), d).joinToString("\n")
+                        val d = text.joinToString("\n") { decrypt(it.trim()) }
+                        "${index + 1}\n$timeLine\n$d"
                     }.joinToString("\n\n")
                     val newBody = decrypted.toResponseBody(contentType)
                     return response.newBuilder().body(newBody).build()

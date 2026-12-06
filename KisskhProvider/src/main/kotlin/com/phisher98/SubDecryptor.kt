@@ -15,14 +15,19 @@ private val IV2 = intArrayOf(909653298, 909193779, 925905208, 892483379)
 private val IV3 = intArrayOf(946894696, 1634749029, 1127508082, 1396271183)
 
 fun decrypt(encryptedB64: String): String {
+    val trimmed = encryptedB64.trim()
+    if (trimmed.isEmpty()) return ""
+
+    val encryptedBytes = runCatching { base64DecodeArray(trimmed) }.getOrNull()
+    if (encryptedBytes == null || encryptedBytes.isEmpty() || encryptedBytes.size % 16 != 0) {
+        return trimmed
+    }
+
     val keyIvPairs = listOf(
         Pair(KEY.toByteArray(Charsets.UTF_8), IV.toByteArray()),
         Pair(KEY2.toByteArray(Charsets.UTF_8), IV2.toByteArray()),
         Pair(KEY3.toByteArray(Charsets.UTF_8), IV3.toByteArray())
     )
-
-    val encryptedBytes = runCatching { base64DecodeArray(encryptedB64) }.getOrNull()
-        ?: return ""
 
     for ((keyBytes, ivBytes) in keyIvPairs) {
         try {
