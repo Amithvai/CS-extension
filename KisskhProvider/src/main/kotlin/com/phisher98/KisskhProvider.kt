@@ -30,6 +30,15 @@ class KisskhProvider : MainAPI() {
         private const val API_VERSION = "2.8.10"
         private val KEY_CACHE = mutableMapOf<String, String>()
         private val NON_ALPHANUM_REGEX = Regex("[^a-zA-Z0-9]")
+        private val HTTP_STATUS_REGEX = Regex("""(?:\(|HTTP\s+)(\d{3})\b""")
+
+        private fun httpErrorCode(e: Throwable): Int? =
+            HTTP_STATUS_REGEX.find(e.message ?: "")?.groupValues?.get(1)?.toIntOrNull()
+
+        /** 4xx = penolakan per-request (mis. "Legal Issues!" untuk judul tertentu).
+         *  Bukan indikator domain mati, jangan masuk negative cache. */
+        private fun isClientError(e: Throwable): Boolean =
+            httpErrorCode(e)?.let { it in 400..499 } ?: false
 
         /** Domain mirror Kisskh, urutan prioritas (semua sinkron, verifikasi 2026-10).
          *  kisskh.is = domain resmi baru (pengumuman Facebook KissKH, pindah dari kisskh.nl) */
@@ -73,30 +82,47 @@ class KisskhProvider : MainAPI() {
         TvType.Anime
     )
 
-    /** Fetch teks dengan fallback multi-domain + negative cache */
+    /** Fetch teks dengan fallback multi-domain + negative cache.
+     *  Error 4xx (mis. HTTP 400 "Legal Issues!") adalah penolakan per-judul/per-request:
+     *  jangan menandai domain mati, karena itu akan melumpuhkan seluruh provider. */
     private suspend fun fetchApiText(url: String, referer: String? = null): String {
         val host = hostOf(url)
-        if (!isDead(host)) {
-            runCatching { app.get(url, referer = referer, timeout = API_TIMEOUT).text }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { return it }
-            markDead(host)
+        var clientError: Exception? = null
+        var lastError: Exception? = null
+
+        if (host == null || !isDead(host)) {
+            try {
+                val text = app.get(url, referer = referer, timeout = API_TIMEOUT).text
+                // Respons kosong (mis. endpoint Sub tanpa subtitle) bukan tanda domain mati.
+                if (text.isNotBlank()) return text
+            } catch (e: Exception) {
+                lastError = e
+                if (isClientError(e)) clientError = e else if (host != null) markDead(host)
+            }
         }
+
         for (domain in domains) {
             val mirrorHost = hostOf(domain) ?: continue
             if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = url.replace(host ?: "", mirrorHost)
-            val text = runCatching { app.get(mirrorUrl, referer = referer, timeout = API_TIMEOUT).text }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-            if (text != null) {
-                mainUrl = domain
-                return text
+            val mirrorUrl = if (host != null) url.replace(host, mirrorHost) else url
+            try {
+                val text = app.get(mirrorUrl, referer = referer, timeout = API_TIMEOUT).text
+                if (text.isNotBlank()) {
+                    mainUrl = domain
+                    return text
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (isClientError(e)) clientError = e else markDead(mirrorHost)
             }
-            markDead(mirrorHost)
         }
-        throw ErrorLoadingException("Semua domain Kisskh tidak dapat diakses")
+
+        throw ErrorLoadingException(
+            if (clientError != null)
+                "Kisskh menolak permintaan (HTTP ${httpErrorCode(clientError)}): ${clientError.message}"
+            else
+                "Semua domain Kisskh tidak dapat diakses: ${lastError?.message ?: "respons kosong"}"
+        )
     }
 
     /** Normalisasi URL lama ke domain aktif */
@@ -180,8 +206,9 @@ class KisskhProvider : MainAPI() {
             ?: throw ErrorLoadingException("Invalid JSON response")
 
         val episodes = res.episodes?.map { eps ->
-            newEpisode(Data(res.title, eps.number, res.id, eps.id).toJson()) {
-                this.episode = eps.number
+            val number = eps.number?.toInt()
+            newEpisode(Data(res.title, number, res.id, eps.id).toJson()) {
+                this.episode = number
             }
         } ?: throw ErrorLoadingException("No episodes found")
 
@@ -227,17 +254,11 @@ class KisskhProvider : MainAPI() {
         val lowerUrl = url.lowercase()
         return when {
             // Standard quality markers
-            lowerUrl.contains("2160p") || lowerUrl.contains("4k") -> Qualities.P2160.value
-            lowerUrl.contains("1080p") -> Qualities.P1080.value
-            lowerUrl.contains("720p") -> Qualities.P720.value
-            lowerUrl.contains("480p") -> Qualities.P480.value
-            lowerUrl.contains("360p") -> Qualities.P360.value
-            // Kisskh URL pattern: v{number} where higher = better quality
-            // v765 = 720p (default), v1080 = 1080p, etc.
-            lowerUrl.contains("v1080") -> Qualities.P1080.value
-            lowerUrl.contains("v765") -> Qualities.P720.value
-            lowerUrl.contains("v480") -> Qualities.P480.value
-            lowerUrl.contains("v360") -> Qualities.P360.value
+            lowerUrl.contains("2160p") || lowerUrl.contains("4k") || lowerUrl.contains("v2160") -> Qualities.P2160.value
+            lowerUrl.contains("1080p") || lowerUrl.contains("v1080") || lowerUrl.contains("fullhd") -> Qualities.P1080.value
+            lowerUrl.contains("720p") || lowerUrl.contains("v720") || lowerUrl.contains("v765") -> Qualities.P720.value
+            lowerUrl.contains("480p") || lowerUrl.contains("v480") -> Qualities.P480.value
+            lowerUrl.contains("360p") || lowerUrl.contains("v360") -> Qualities.P360.value
             // Default to 720p for kisskh streams
             lowerUrl.contains("hls") || lowerUrl.contains("cdnvideo") -> Qualities.P720.value
             else -> Qualities.P720.value
@@ -281,76 +302,79 @@ class KisskhProvider : MainAPI() {
     ): Boolean {
         val loadData = tryParseJson<Data>(data) ?: throw ErrorLoadingException("Gagal memuat data")
 
-        // Video key wajib untuk dapat stream. Subtitle key opsional (jangan blokir
-        // pemutaran bila gagal). Fetch videoKey dulu, subKey parallel non-blocking.
-        val videoKey = fetchKey("$KEY_FETCH_API${loadData.epsId}&version=$API_VERSION")
-
-        val subKeyDeferred = coroutineScope {
-            async {
+        return coroutineScope {
+            // Kedua key diambil bersamaan (async sebelum await), bukan berurutan.
+            val videoKeyDeferred = async {
+                fetchKey("$KEY_FETCH_API${loadData.epsId}&version=$API_VERSION")
+            }
+            // Subtitle key opsional: kegagalannya tidak boleh memblokir pemutaran.
+            val subKeyDeferred = async {
                 runCatching { fetchKey("$SUB_FETCH_API${loadData.epsId}&version=$API_VERSION") }.getOrNull()
             }
-        }
 
-        val episodeUrl = "$mainUrl/api/DramaList/Episode/${loadData.epsId}.png?err=false&ts=&time=&kkey=$videoKey"
-        val episodeReferer = "$mainUrl/Drama/${getTitle(loadData.title ?: "")}/Episode-${loadData.eps}?id=${loadData.id}&ep=${loadData.epsId}&page=0&pageSize=100"
+            var found = false
+            val linkCallback: (ExtractorLink) -> Unit = { link ->
+                found = true
+                callback.invoke(link)
+            }
 
-        val sourcesText = runCatching { fetchApiText(episodeUrl, referer = episodeReferer) }.getOrNull()
-        val source = sourcesText?.let { tryParseJson<Sources>(it) }
-
-        var found = false
-        if (source != null) {
-            listOf(source.video, source.thirdParty).amap { link ->
-                safeApiCall {
-                    if (link?.contains(".m3u8") == true) {
-                        // HLS langsung: emit M3U8 link (tidak perlu generate playlist manual,
-                        // M3u8Helper hanya untuk multi-quality playlist; master m3u8 sudah cukup)
-                        callback.invoke(
-                            newExtractorLink(
-                                this.name,
-                                this.name,
-                                fixUrl(link),
-                                INFER_TYPE
-                            ) {
-                                this.referer = "$mainUrl/"
-                                this.quality = inferQuality(link)
-                                this.headers = mapOf(
-                                    "Referer" to "$mainUrl/",
-                                    "Origin" to mainUrl
+            val emitSource: suspend (String?) -> Unit = { link ->
+                if (!link.isNullOrBlank()) {
+                    safeApiCall {
+                        when {
+                            // Type 2 = widget countdown untuk episode yang belum tayang, bukan video.
+                            link.contains("tickcounter.com", true) -> Unit
+                            link.contains(".m3u8", true) || link.contains(".mp4", true) -> {
+                                val isHls = link.contains(".m3u8", true)
+                                linkCallback(
+                                    newExtractorLink(
+                                        this@KisskhProvider.name,
+                                        this@KisskhProvider.name,
+                                        fixUrl(link),
+                                        INFER_TYPE
+                                    ) {
+                                        this.referer = "$mainUrl/"
+                                        this.quality = inferQuality(link)
+                                        if (isHls) this.headers = mapOf(
+                                            "Referer" to "$mainUrl/",
+                                            "Origin" to mainUrl
+                                        )
+                                    }
                                 )
                             }
-                        )
-                        found = true
-                    } else if (link?.contains("mp4") == true) {
-                        callback.invoke(
-                            newExtractorLink(
-                                this.name,
-                                this.name,
-                                url = fixUrl(link),
-                                INFER_TYPE
-                            ) {
-                                this.referer = mainUrl
-                                this.quality = inferQuality(link)
-                            }
-                        )
-                        found = true
-                    } else {
-                        loadExtractor(
-                            link?.substringBefore("=http") ?: return@safeApiCall,
-                            "$mainUrl/",
-                            subtitleCallback,
-                            callback
-                        )
+                            // Kirim URL utuh: format ThirdParty sekarang memuat parameter
+                            // `caption_1=https://...` yang dulu terpotong oleh substringBefore("=http").
+                            else -> loadExtractor(link, "$mainUrl/", subtitleCallback, linkCallback)
+                        }
                     }
                 }
             }
-        }
 
-        // Subtitle opsional — jangan gagalkan pemutaran bila subKey null
-        subKeyDeferred.await()?.let { subKey ->
-            runCatching { processSubtitles(subKey, loadData.epsId, subtitleCallback) }
-        }
+            val videoKey = videoKeyDeferred.await()
+            val episodeUrl = "$mainUrl/api/DramaList/Episode/${loadData.epsId}.png?err=false&ts=&time=&kkey=$videoKey"
+            val episodeReferer = "$mainUrl/Drama/${getTitle(loadData.title ?: "")}/Episode-${loadData.eps}?id=${loadData.id}&ep=${loadData.epsId}&page=0&pageSize=100"
 
-        return found || source != null
+            val source = runCatching { fetchApiText(episodeUrl, referer = episodeReferer) }
+                .getOrNull()
+                ?.let { tryParseJson<Sources>(it) }
+
+            if (source != null) {
+                // Type 2 menandakan episode terkunci: Video berisi countdown, lewati.
+                if (source.type != 2) {
+                    emitSource(source.video)
+                    emitSource(source.videoTmp)
+                }
+                emitSource(source.thirdParty)
+            }
+
+            // Subtitle opsional — jangan gagalkan pemutaran bila subKey null
+            subKeyDeferred.await()?.let { subKey ->
+                runCatching { processSubtitles(subKey, loadData.epsId, subtitleCallback) }
+            }
+
+            // Sukses hanya bila benar-benar ada link yang di-emit.
+            found
+        }
     }
 
     private suspend fun processSubtitles(subKey: String, epsId: Int?, subtitleCallback: (SubtitleFile) -> Unit) {
@@ -404,7 +428,10 @@ class KisskhProvider : MainAPI() {
 
     data class Sources(
         @JsonProperty("Video") val video: String?,
+        @JsonProperty("Video_tmp") val videoTmp: String?,
         @JsonProperty("ThirdParty") val thirdParty: String?,
+        @JsonProperty("Type") val type: Int?,
+        @JsonProperty("dataSaver") val dataSaver: String?,
     )
 
     data class Subtitle(
@@ -426,7 +453,8 @@ class KisskhProvider : MainAPI() {
 
     data class Episodes(
         @JsonProperty("id") val id: Int?,
-        @JsonProperty("number") val number: Int?,
+        // API Kisskh mengirim nomor episode sebagai float (mis. 4.0).
+        @JsonProperty("number") val number: Double?,
         @JsonProperty("sub") val sub: Int?,
     )
 

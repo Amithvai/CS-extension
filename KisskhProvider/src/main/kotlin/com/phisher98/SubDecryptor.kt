@@ -7,17 +7,22 @@ import javax.crypto.spec.SecretKeySpec
 
 private const val KEY = "AmSmZVcH93UQUezi"
 private const val KEY2 = "8056483646328763"
+// Pasangan ketiga dipakai situs Kisskh saat ini (scripts.075605d76f7d5f68.js -> a3).
+private const val KEY3 = "sWODXX04QRTkHdlZ"
 
 private val IV = intArrayOf(1382367819, 1465333859, 1902406224, 1164854838)
 private val IV2 = intArrayOf(909653298, 909193779, 925905208, 892483379)
+private val IV3 = intArrayOf(946894696, 1634749029, 1127508082, 1396271183)
 
 fun decrypt(encryptedB64: String): String {
     val keyIvPairs = listOf(
         Pair(KEY.toByteArray(Charsets.UTF_8), IV.toByteArray()),
-        Pair(KEY2.toByteArray(Charsets.UTF_8), IV2.toByteArray())
+        Pair(KEY2.toByteArray(Charsets.UTF_8), IV2.toByteArray()),
+        Pair(KEY3.toByteArray(Charsets.UTF_8), IV3.toByteArray())
     )
 
-    val encryptedBytes = base64DecodeArray(encryptedB64)
+    val encryptedBytes = runCatching { base64DecodeArray(encryptedB64) }.getOrNull()
+        ?: return ""
 
     for ((keyBytes, ivBytes) in keyIvPairs) {
         try {
@@ -26,7 +31,8 @@ fun decrypt(encryptedB64: String): String {
             // Key/IV pair failed, trying next pair
         }
     }
-    return "Decryption failed: All keys/IVs failed"
+    // Jangan kembalikan teks error sebagai subtitle — akan tampil sebagai baris sampah.
+    return ""
 }
 
 private fun decryptWithKeyIv(keyBytes: ByteArray, ivBytes: ByteArray, encryptedBytes: ByteArray): String {
