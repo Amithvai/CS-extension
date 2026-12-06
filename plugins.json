@@ -227,10 +227,10 @@
   },
   {
     "iconUrl": "https://torrentio.strem.fun/images/logo_v1.png",
-    "fileHash": "sha256-08951d031aec2fcf393ad6c9a35c399ee940527b74c56e62c1535c318bc85ea8",
+    "fileHash": "sha256-c3a019355410c5c2a9fa69ee48f7f52ff2ec1e1537a902777acd7cdba772666b",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 200092,
+    "fileSize": 209745,
     "status": 1,
     "language": "en",
     "authors": [
@@ -244,7 +244,7 @@
       "TvSeries",
       "Anime"
     ],
-    "version": 97,
+    "version": 98,
     "internalName": "TorraStreamProvider",
     "description": "#1 Best Extension \u2013 MultiAPI-Based with 4K Torrent Support (Debian) Use Extension Settings",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/TorraStreamProvider.cs3",
