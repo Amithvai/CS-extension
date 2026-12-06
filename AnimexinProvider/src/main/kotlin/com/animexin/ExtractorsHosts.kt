@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.Jsoup
+import java.net.URI
 import java.net.URLDecoder
 
 /**
@@ -44,7 +45,9 @@ class Odysee : ExtractorApi() {
 
     private companion object {
         val API = "https://api.na-backend.odysee.com/api/v1/proxy?m=get"
-        val PATH_REGEX = Regex("""/(?:\$|%24)embed/([^?]*)""")
+        // URL live animexin.dev berbentuk /%24/embed/<claim> — slash setelah
+        // $/%24 wajib ada di regex (tanpa itu claim tidak pernah tertangkap).
+        val PATH_REGEX = Regex("""/(?:\$|%24)/embed/([^?]*)""")
         val SIG_REGEX = Regex("""(?:\?|&)signature=([^&]+)""")
         val SIG_TS_REGEX = Regex("""(?:\?|&)signature_ts=([^&]+)""")
     }
@@ -163,7 +166,9 @@ class DTube : ExtractorApi() {
     }
 
     data class DTubeMeta(
-        val videoUrl: String? = null,
+        // API api.d.tube memakai snake_case ("video_url" terverifikasi live);
+        // tanpa anotasi ini mapping bergantung strategi naming mapper.
+        @JsonProperty("video_url") val videoUrl: String? = null,
         val title: String? = null,
         val status: String? = null
     )
@@ -362,7 +367,7 @@ class Rumble : ExtractorApi() {
 
         val m3u8 = HLS_URL_REGEX.find(script)?.groupValues?.get(1)
             ?.replace("\\/", "/")
-            ?: return
+            ?: throw ErrorLoadingException("Rumble: URL HLS tidak ditemukan di halaman embed")
 
         callback.invoke(
             newExtractorLink(
@@ -378,11 +383,17 @@ class Rumble : ExtractorApi() {
 }
 
 // ---------------------------------------------------------------------------
-// DoodStream family (playmogo.com)
+// DoodStream family (multi-domain, origin per-URL embed)
 // ---------------------------------------------------------------------------
 
 /**
- * Server DoodStream (playmogo.com) — dipakai animexin.dev sebagai salah satu mirror.
+ * Server DoodStream — dipakai animexin.dev sebagai salah satu mirror.
+ * Domainnya berotasi antar-era episode (playmogo.com untuk episode terkini;
+ * my3cloud.com, doods.pro, dood.li, dood.to, ds2play.com, dooood.com,
+ * myvidplay.com, do7go.com di episode lama — terverifikasi pada audit
+ * 2026-12), jadi pass_md5 wajib diambil dari origin URL embed itu sendiri,
+ * bukan dari mainUrl yang dikunci ke satu host. Subclass di bawah hanya
+ * untuk mendaftarkan tiap domain agar loadExtractor mau men-dispatch.
  *
  * Pola ekstraksi standar DoodStream:
  *  1. GET /e/<id>  -> cari path '/pass_md5/<token-id>/<file-hash>' di script
@@ -390,7 +401,7 @@ class Rumble : ExtractorApi() {
  *     -> balas URL direct MP4
  *  3. Tambahkan suffix acak + ?token=<file-hash>&expiry=<now>
  */
-class DoodAnimexin : ExtractorApi() {
+open class DoodAnimexin : ExtractorApi() {
     override val name = "DoodStream"
     override val mainUrl = "https://playmogo.com"
     override val requiresReferer = false
@@ -407,27 +418,72 @@ class DoodAnimexin : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        // Origin dari URL embed itu sendiri — domain Dood berotasi per era,
+        // pass_md5 hanya valid di origin yang menerbitkannya.
+        val origin = runCatching {
+            val uri = URI(url)
+            val scheme = uri.scheme ?: "https"
+            val port = if (uri.port != -1) ":${uri.port}" else ""
+            "$scheme://${uri.host}$port"
+        }.getOrDefault(mainUrl)
+
         val embedPage = app.get(url, headers = mapOf("User-Agent" to EXTRACTOR_UA), timeout = 15_000L).text
-        val passPath = PASS_MD5_REGEX.find(embedPage)?.groupValues?.get(1) ?: return
+        val passPath = PASS_MD5_REGEX.find(embedPage)?.groupValues?.get(1)
+            ?: throw ErrorLoadingException("DoodStream: pass_md5 tidak ditemukan di $url")
         val fileHash = passPath.substringAfterLast('/')
         val lotPath = passPath.substringBeforeLast('/')
 
         val direct = app.get(
-            "$mainUrl/pass_md5/$lotPath/$fileHash",
+            "$origin/pass_md5/$lotPath/$fileHash",
             headers = mapOf("User-Agent" to EXTRACTOR_UA),
             referer = url,
             timeout = 15_000L
         ).text.trim()
 
-        if (!direct.startsWith("http")) return
+        if (!direct.startsWith("http")) {
+            throw ErrorLoadingException("DoodStream: pass_md5 balas tidak valid di $origin")
+        }
         val random = (1..10).map { CHARS.random() }.joinToString("")
         val finalUrl = "$direct$random?token=$fileHash&expiry=${System.currentTimeMillis()}"
 
         callback.invoke(
             newExtractorLink(name, name, finalUrl, ExtractorLinkType.VIDEO) {
-                this.referer = "$mainUrl/"
+                this.referer = "$origin/"
                 this.headers = mapOf("User-Agent" to EXTRACTOR_UA)
             }
         )
     }
+}
+
+/** Mirror DoodStream yang teramati di halaman episode lama animexin.dev (audit 2026-12). */
+class DoodMy3Cloud : DoodAnimexin() {
+    override val mainUrl = "https://my3cloud.com"
+}
+
+class DoodPro : DoodAnimexin() {
+    override val mainUrl = "https://doods.pro"
+}
+
+class DoodLi : DoodAnimexin() {
+    override val mainUrl = "https://dood.li"
+}
+
+class DoodTo : DoodAnimexin() {
+    override val mainUrl = "https://dood.to"
+}
+
+class Ds2Play : DoodAnimexin() {
+    override val mainUrl = "https://ds2play.com"
+}
+
+class Dooood : DoodAnimexin() {
+    override val mainUrl = "https://dooood.com"
+}
+
+class MyVidPlay : DoodAnimexin() {
+    override val mainUrl = "https://myvidplay.com"
+}
+
+class Do7Go : DoodAnimexin() {
+    override val mainUrl = "https://do7go.com"
 }

@@ -5,6 +5,8 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.*
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicInteger
 
 class AnimexinProvider : MainAPI() {
     override var mainUrl = "https://animexin.dev"
@@ -16,19 +18,21 @@ class AnimexinProvider : MainAPI() {
 
     private val cloudflareKiller by lazy { CloudflareKiller() }
 
-    private val posterHeaders: Map<String, String>
-        get() {
-            val base = mutableMapOf(
-                "Referer" to "$mainUrl/",
-                "User-Agent" to "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-                "Accept" to "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            )
-            runCatching { cloudflareKiller.getCookieHeaders(mainUrl).toMap() }
-                .getOrNull()
-                ?.forEach { (k, v) -> base[k] = v }
-            return base
-        }
+    // Di-cache: dulu getter ini memanggil getCookieHeaders() di setiap akses
+    // (30x per halaman listing). Cookie Cloudflare Killer cukup diambil sekali
+    // per instance provider.
+    private val posterHeaders: Map<String, String> by lazy {
+        val base = mutableMapOf(
+            "Referer" to "$mainUrl/",
+            "User-Agent" to "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+            "Accept" to "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        )
+        runCatching { cloudflareKiller.getCookieHeaders(mainUrl).toMap() }
+            .getOrNull()
+            ?.forEach { (k, v) -> base[k] = v }
+        base
+    }
 
     private fun Element?.getImageAttr(): String? {
         if (this == null) return null
@@ -73,14 +77,31 @@ class AnimexinProvider : MainAPI() {
         val href = fixUrl(a.attr("href"))
         if (title.isEmpty() || href.isEmpty()) return null
         val posterUrl = a.selectFirst("img").getImageAttr()
-        return newMovieSearchResponse(title, href, TvType.Movie) {
+        // Kartu film menandai diri lewat .typez ("Movie"); judul film juga
+        // umumnya memuat kata "Movie" (pengecualian: BTTH Movie memakai .typez).
+        val cardType = this.selectFirst(".typez")?.text().orEmpty()
+        val searchType = if (
+            cardType.contains("Movie", ignoreCase = true) ||
+            title.contains("Movie", ignoreCase = true)
+        ) TvType.Movie else TvType.Anime
+        return newMovieSearchResponse(title, href, searchType) {
             this.posterUrl = posterUrl
             this.posterHeaders = this@AnimexinProvider.posterHeaders
         }
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        val document = app.get("$mainUrl/page/$page/?s=$query", referer = "$mainUrl/", interceptor = cloudflareKiller).document
+        // Query wajib di-encode: spasi/&/# dari input pengguna merusak URL bila
+        // dimasukkan mentah. Halaman melewati hasil terakhir membalas HTTP 404
+        // dan app.get melempar — untuk page > 1 itu berarti "selesai", bukan
+        // gagal; halaman pertama tetap melempar agar error asli terlihat.
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        val document = try {
+            app.get("$mainUrl/page/$page/?s=$encodedQuery", referer = "$mainUrl/", interceptor = cloudflareKiller).document
+        } catch (e: Exception) {
+            if (page > 1) return emptyList<SearchResponse>().toNewSearchResponseList()
+            throw e
+        }
         return document.select("div.listupd > article")
             .mapNotNull { it.toSearchResult() }
             .toNewSearchResponseList()
@@ -101,12 +122,19 @@ class AnimexinProvider : MainAPI() {
         return if (tvtag == TvType.TvSeries) {
             val episodeRegex = Regex("""(\d+)""")
 
-            val episodes = document.select("div.eplister > ul > li").map { info ->
+            val episodes = document.select("div.eplister > ul > li").mapNotNull { info ->
                 val episodeHref = info.select("a").attr("href")
                 val episodePoster = info.selectFirst("a img").getImageAttr()
 
                 val epText = info.selectFirst("div.epl-num")?.text().orEmpty()
                 val epnum = episodeRegex.find(epText)?.groupValues?.get(1)?.toIntOrNull()
+
+                // Sebagian series menyelipkan li pengumuman di urutan pertama
+                // (mis. Perfect World: "Information!!!" dengan epl-num "Hiatus"
+                // menuju ...-information/). Lihat: itu bukan episode dan
+                // halamannya tidak punya .mobius — saring khusus branch series.
+                if (episodeHref.isBlank()) return@mapNotNull null
+                if (epnum == null && episodeHref.contains("information")) return@mapNotNull null
 
                 newEpisode(episodeHref) {
                     this.episode = epnum
@@ -139,7 +167,9 @@ class AnimexinProvider : MainAPI() {
      *  - Satu option bisa berisi >1 iframe -> semua iframe di-iterasi.
      *  - mega.nz sengaja dilewati (tidak ada extractor yang bisa memutar embed-nya).
      *  - animexinfansub.seekplayer.vip adalah SPA (player JS), belum ada
-     *    extractor -> loadExtractor hanya no-op untuk URL itu.
+     *    extractor -> loadExtractor hanya no-op untuk URL itu. Hal yang sama
+     *    berlaku untuk gdriveplayer.to & terabox.com di episode lama/RAW,
+     *    yang belum punya extractor (lihat audit 2026-12).
      */
     override suspend fun loadLinks(
         data: String,
@@ -149,6 +179,14 @@ class AnimexinProvider : MainAPI() {
     ): Boolean {
         val document = app.get(data, referer = "$mainUrl/", interceptor = cloudflareKiller).document
         val processed = mutableSetOf<String>()
+        // Diukur dari callback nyata: loadExtractor untuk host tak dikenal
+        // hanya no-op senyap tanpa melempar exception, jadi "tidak crash"
+        // bukan bukti berhasil. Return true hanya bila ada link yang ter-emit.
+        val emitted = AtomicInteger(0)
+        val countingCallback: (ExtractorLink) -> Unit = {
+            emitted.incrementAndGet()
+            callback(it)
+        }
         document.select(".mobius option").forEach { server ->
             val base64 = server.attr("value").trim()
             if (base64.isBlank()) return@forEach
@@ -156,10 +194,12 @@ class AnimexinProvider : MainAPI() {
             Jsoup.parse(decoded).select("iframe").forEach { iframe ->
                 val url = Http(iframe.attr("src").trim())
                 if (url.startsWith("http") && !url.contains("mega.nz") && processed.add(url)) {
-                    loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
+                    runCatching {
+                        loadExtractor(url, "$mainUrl/", subtitleCallback, countingCallback)
+                    }
                 }
             }
         }
-        return true
+        return emitted.get() > 0
     }
 }

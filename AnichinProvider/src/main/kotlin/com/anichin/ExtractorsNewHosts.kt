@@ -41,7 +41,9 @@ class Odysee : ExtractorApi() {
 
     private companion object {
         val API = "https://api.na-backend.odysee.com/api/v1/proxy?m=get"
-        val PATH_REGEX = Regex("""/(?:\$|%24)embed/([^?]*)""")
+        // URL live berbentuk /%24/embed/<claim> — slash setelah $/%24 wajib
+        // ada (audit Animexin 2026-12; porting dari AnimexinProvider).
+        val PATH_REGEX = Regex("""/(?:\$|%24)/embed/([^?]*)""")
         val SIG_REGEX = Regex("""(?:\?|&)signature=([^&]+)""")
         val SIG_TS_REGEX = Regex("""(?:\?|&)signature_ts=([^&]+)""")
     }
@@ -161,7 +163,8 @@ class DTube : ExtractorApi() {
     }
 
     data class DTubeMeta(
-        val videoUrl: String? = null,
+        // API api.d.tube memakai snake_case ("video_url" terverifikasi live).
+        @JsonProperty("video_url") val videoUrl: String? = null,
         val title: String? = null,
         val status: String? = null
     )

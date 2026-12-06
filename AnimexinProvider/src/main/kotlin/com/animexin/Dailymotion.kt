@@ -1,6 +1,7 @@
 package com.animexin
 
 import com.lagradost.cloudstream3.AudioFile
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newAudioFile
@@ -67,8 +68,10 @@ open class Dailymotion : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val embedUrl = getEmbedUrl(url) ?: return
-        val id = getVideoId(embedUrl) ?: return
+        val embedUrl = getEmbedUrl(url)
+            ?: throw ErrorLoadingException("Dailymotion: URL embed tidak dikenali: $url")
+        val id = getVideoId(embedUrl)
+            ?: throw ErrorLoadingException("Dailymotion: id video tidak ditemukan di $embedUrl")
 
         // 1) Metadata JSON -> master m3u8 (+ subtitle SRT cadangan)
         val metadataText = runCatching {
@@ -90,13 +93,14 @@ open class Dailymotion : ExtractorApi() {
 
         if (masterUrl.isNullOrBlank()) {
             // Tidak ada master? Tidak bisa lanjut.
-            return
+            throw ErrorLoadingException("Dailymotion: URL master m3u8 tidak ditemukan untuk video $id")
         }
 
         // 2) Fetch master playlist -> variant + audio + subtitle
         val master = runCatching {
             app.get(masterUrl, referer = embedUrl, timeout = 15_000L).text
-        }.getOrNull() ?: return
+        }.getOrNull()
+            ?: throw ErrorLoadingException("Dailymotion: gagal memuat master playlist untuk video $id")
 
         // Audio per GROUP-ID. Dailymotion bisa punya >1 audio group
         // (mis. 0_aac_q1 untuk 288p, 0_aac_q2 untuk 480p). Pasangkan

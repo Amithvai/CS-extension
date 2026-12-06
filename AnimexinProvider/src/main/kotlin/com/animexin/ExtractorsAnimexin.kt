@@ -1,9 +1,11 @@
 package com.animexin
 
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.extractors.Filesim
 import com.lagradost.cloudstream3.extractors.StreamSB
 import com.lagradost.cloudstream3.extractors.StreamWishExtractor
+import com.lagradost.cloudstream3.extractors.VidHidePro
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -39,7 +41,7 @@ open class Vtbe : ExtractorApi() {
                 )
             }
         }
-        return null
+        throw ErrorLoadingException("Vtbe: link m3u8 tidak ditemukan di halaman embed")
     }
 }
 
@@ -55,6 +57,17 @@ class waaw : StreamSB() {
 class FileMoonSx : Filesim() {
     override val mainUrl = "https://filemoon.sx"
     override val name = "FileMoonSx"
+}
+
+/**
+ * Mirror Filelions (label "Filelions") yang teramati di episode lama
+ * animexin.dev (Renegade Immortal ep1-3, audit 2026-12). Keluarga
+ * Filelions/VidHide — core tidak men-dispatch domain filelions.online,
+ * sama seperti preseden FilelionsOnline di AnichinProvider.
+ */
+class FilelionsOnline : VidHidePro() {
+    override var name = "Filelions"
+    override var mainUrl = "https://filelions.online"
 }
 
 /** Perbaiki URL protocol-relative (mis. //ok.ru/videoembed/...). */
