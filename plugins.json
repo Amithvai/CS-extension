@@ -181,28 +181,6 @@
     "name": "NgeFilm21Provider"
   },
   {
-    "fileHash": "sha256-f8968a2b5beb19477d313ea5ccf4d84dd2ec8c2ec4a134d8679ac1ddb609488b",
-    "apiVersion": 1,
-    "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 49638,
-    "status": 1,
-    "language": "id",
-    "authors": [
-      "MWK"
-    ],
-    "tvTypes": [
-      "AsianDrama",
-      "TvSeries",
-      "Anime",
-      "Movie"
-    ],
-    "version": 14,
-    "internalName": "Nomat",
-    "description": "Nomat - Streaming Movie and TV Series",
-    "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/Nomat.cs3",
-    "name": "Nomat"
-  },
-  {
     "iconUrl": "https://www.google.com/s2/favicons?domain=onetouchtv.xyz/&sz=%size%",
     "fileHash": "sha256-e997fa7d802479eb049a94886fb59958b6765ddea2df10ca64bd41534ce03b45",
     "apiVersion": 1,
@@ -226,10 +204,10 @@
   },
   {
     "iconUrl": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRr-sfek8gXmLpcAppEpaYbUDVtndQbCm_boh1-E91QrmSvsw-2l3-s2JOP&s=10",
-    "fileHash": "sha256-3becde8c67a3ebf572f047d701c8478b1357d8f99c3ccebf8a74f0fa425b9aae",
+    "fileHash": "sha256-32add702ed739ee3436266358b5e0c9a69e8cb2cd8b4eb9c796df66fca4b03cc",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 45299,
+    "fileSize": 50233,
     "status": 1,
     "language": "id",
     "authors": [
@@ -241,7 +219,7 @@
       "Anime",
       "OVA"
     ],
-    "version": 16,
+    "version": 17,
     "internalName": "OtakudesuProvider",
     "description": "OtakuDesu \u2014 Streaming Anime Subtitle Indonesia",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/OtakudesuProvider.cs3",
