@@ -181,10 +181,10 @@
     "name": "NgeFilm21Provider"
   },
   {
-    "fileHash": "sha256-e771576e445f54101805cec2956e7eaf11bea670bb175603d20ddca5710f6f7b",
+    "fileHash": "sha256-f8968a2b5beb19477d313ea5ccf4d84dd2ec8c2ec4a134d8679ac1ddb609488b",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 45800,
+    "fileSize": 49638,
     "status": 1,
     "language": "id",
     "authors": [
@@ -193,9 +193,10 @@
     "tvTypes": [
       "AsianDrama",
       "TvSeries",
+      "Anime",
       "Movie"
     ],
-    "version": 13,
+    "version": 14,
     "internalName": "Nomat",
     "description": "Nomat - Streaming Movie and TV Series",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/Nomat.cs3",
