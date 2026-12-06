@@ -41,29 +41,39 @@ suspend fun invokeTorrentio(
     callback: (ExtractorLink) -> Unit,
     filtered: (ExtractorLink) -> Unit
 ) {
-        val torrentioAPI:String = mainUrl
-        val url = if(season == null) {
-            "$torrentioAPI/stream/movie/$id.json"
-        }
-        else {
-            "$torrentioAPI/stream/series/$id:$season:$episode.json"
-        }
-        val headers = mapOf(
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        )
-        val res = app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
-    res?.streams?.forEach { stream ->
+    if (id.isNullOrBlank()) return
+    val torrentioAPI: String = mainUrl
+    val url = if (season == null) {
+        "$torrentioAPI/stream/movie/$id.json"
+    } else {
+        "$torrentioAPI/stream/series/$id:$season:$episode.json"
+    }
+    val headers = mapOf(
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    )
+    val res = runCatching {
+        app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
+    }.getOrNull() ?: return
+    res.streams.forEach { stream ->
+        val hash = stream.infoHash?.takeIf { it.isNotBlank() } ?: return@forEach
         val formattedTitleName = stream.title
             ?.let { title ->
                 val qualityTermsRegex = RegexPatterns.QUALITY_FULL
                 val tagsList = qualityTermsRegex.findAll(title).map { it.value.uppercase() }.toList()
                 val tags = tagsList.distinct().joinToString(" | ")
-
+                val size = RegexPatterns.SIZE.find(title)
+                    ?.let { m -> "📦 ${m.groupValues[1].replace(',', '.')} ${m.groupValues[2].uppercase()}" }
                 val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.get(1) ?: "0"
                 val provider = RegexPatterns.PROVIDER.find(title)?.groupValues?.get(1)?.trim() ?: "Unknown"
 
-                "Torrentio | $tags | Seeder: $seeder | Provider: $provider".trim()
+                listOfNotNull(
+                    "Torrentio",
+                    tags.takeIf { it.isNotBlank() },
+                    size,
+                    "Seeder: $seeder",
+                    "Provider: $provider"
+                ).joinToString(" | ")
             }
 
         val qualityMatch = RegexPatterns.QUALITY_2160_1080_720
@@ -71,7 +81,7 @@ suspend fun invokeTorrentio(
             ?.value
             ?.lowercase()
 
-        val magnet = generateMagnetLink(stream.infoHash, stream.title ?: stream.name)
+        val magnet = generateMagnetLink(hash, stream.title ?: stream.name)
 
         filtered.invoke(
             newExtractorLink(
@@ -96,13 +106,16 @@ suspend fun invokeTorrentioDebian(
     callback: (ExtractorLink) -> Unit,
     filtered: (ExtractorLink) -> Unit
 ) {
+    if (id.isNullOrBlank()) return
     val url = if (season == null) {
         "$mainUrl/stream/movie/$id.json"
     } else {
         "$mainUrl/stream/series/$id:$season:$episode.json"
     }
-    val res = app.get(url, timeout = 15_000L).text.let { tryParseJson<DebianRoot>(it) }
-    res?.streams?.forEach { stream ->
+    val res = runCatching {
+        app.get(url, timeout = 15_000L).text.let { tryParseJson<DebianRoot>(it) }
+    }.getOrNull() ?: return
+    res.streams.forEach { stream ->
         // Lewati pseudo-stream error Torrentio (mis. "Torrentio\nPutio error"
         // dengan mp4 failed_access sebagai url) agar tidak muncul sebagai sumber
         if (stream.url.isBlank() || stream.name.contains("error", true) ||
@@ -155,13 +168,19 @@ suspend fun invokeTorrentioAnimeDebian(
     callback: (ExtractorLink) -> Unit,
     filtered: (ExtractorLink) -> Unit
 ) {
+    if (id == null || id <= 0) return
     val url = if (type == TvType.Movie) {
         "$mainUrl/stream/movie/kitsu:$id.json"
     } else {
         "$mainUrl/stream/series/kitsu:$id:$episode.json"
     }
-    val res = app.get(url, timeout = 15_000L).text.let { tryParseJson<DebianRoot>(it) }
-    res?.streams?.forEach { stream ->
+    val res = runCatching {
+        app.get(url, timeout = 15_000L).text.let { tryParseJson<DebianRoot>(it) }
+    }.getOrNull() ?: return
+    res.streams.forEach { stream ->
+        if (stream.url.isBlank() || stream.name.contains("error", true) ||
+            stream.url.contains("/videos/failed", true)
+        ) return@forEach
         val fileUrl = stream.url
 
         val size = RegexPatterns.SIZE
@@ -208,6 +227,7 @@ suspend fun invokeTorrentioAnimeType(
     episode: Int? = null,
     filtered: (ExtractorLink) -> Unit
 ) {
+    if (id == null || id <= 0) return
     val url = if (type == TvType.Movie) {
         "$mainUrl/stream/movie/kitsu:$id.json"
     } else {
@@ -217,18 +237,28 @@ suspend fun invokeTorrentioAnimeType(
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     )
-    val res = app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
-    res?.streams?.forEach { stream ->
+    val res = runCatching {
+        app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
+    }.getOrNull() ?: return
+    res.streams.forEach { stream ->
+        val hash = stream.infoHash?.takeIf { it.isNotBlank() } ?: return@forEach
         val formattedTitleName = stream.title
             ?.let { title ->
                 val qualityTermsRegex = RegexPatterns.QUALITY_FULL
                 val tagsList = qualityTermsRegex.findAll(title).map { it.value.uppercase() }.toList()
                 val tags = tagsList.distinct().joinToString(" | ")
-
+                val size = RegexPatterns.SIZE.find(title)
+                    ?.let { m -> "📦 ${m.groupValues[1].replace(',', '.')} ${m.groupValues[2].uppercase()}" }
                 val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.get(1) ?: "0"
                 val provider = RegexPatterns.PROVIDER.find(title)?.groupValues?.get(1)?.trim() ?: "Unknown"
 
-                "Torrentio | $tags | Seeder: $seeder | Provider: $provider".trim()
+                listOfNotNull(
+                    "Torrentio",
+                    tags.takeIf { it.isNotBlank() },
+                    size,
+                    "Seeder: $seeder",
+                    "Provider: $provider"
+                ).joinToString(" | ")
             }
 
         val qualityMatch = RegexPatterns.QUALITY_2160_1080_720
@@ -236,7 +266,7 @@ suspend fun invokeTorrentioAnimeType(
             ?.value
             ?.lowercase()
 
-        val magnet = generateMagnetLink(stream.infoHash, stream.title ?: stream.name)
+        val magnet = generateMagnetLink(hash, stream.title ?: stream.name)
         filtered.invoke(
             newExtractorLink(
                 "Torrentio",
@@ -258,6 +288,7 @@ suspend fun invokeSubtitleAPI(
     episode: Int? = null,
     subtitleCallback: (SubtitleFile) -> Unit,
 ) {
+    if (id.isNullOrBlank()) return
     val url = if (season == null) {
         "$SubtitlesAPI/subtitles/movie/$id.json"
     } else {
@@ -266,80 +297,103 @@ suspend fun invokeSubtitleAPI(
     val headers = mapOf(
         "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     )
-    app.get(url, headers = headers, timeout = 10_000L).text
-        .let { tryParseJson<SubtitlesAPI>(it) }?.subtitles?.amap { it ->
-            val lan = getLanguage(it.lang) ?:"Unknown"
-            val suburl = it.url
-            subtitleCallback.invoke(
-                newSubtitleFile(
-                    lan.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() },
-                    suburl
-                )
+    val res = runCatching {
+        app.get(url, headers = headers, timeout = 10_000L).text.let { tryParseJson<SubtitlesAPI>(it) }
+    }.getOrNull() ?: return
+    res.subtitles?.amap { it ->
+        val suburl = it.url?.takeIf { u -> u.isNotBlank() } ?: return@amap
+        val lan = getLanguage(it.lang) ?: "Unknown"
+        subtitleCallback.invoke(
+            newSubtitleFile(
+                lan.replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.getDefault()) else c.toString() },
+                suburl
             )
-        }
+        )
+    }
 }
 
 suspend fun invokeAnimetosho(
     id: Int? = null,
-    callback: (ExtractorLink) -> Unit
+    filtered: (ExtractorLink) -> Unit
 ) {
+    if (id == null || id <= 0) return
     val url = "$AnimetoshoAPI/json?eid=$id"
-    val parsedList = app.get(url, timeout = 10_000L).text.let { tryParseJson<Array<AnimetoshoItem>>(it) }?.toList() ?: emptyList()
-    parsedList.sortedByDescending { it.seeders }.forEach { item ->
-        item.magnetUri.let { magnet ->
-            val formattedTitleName = item.torrentName
-                .let { title ->
-                    val tags = RegexPatterns.TAGS_BRACKET.findAll(title)
-                        .map { match -> "[${match.groupValues[1]}]" }
-                        .joinToString(" | ")
-                    val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.get(1) ?: ""
-                    "Animetosho | $tags | Seeder: $seeder".trim()
-                }
-            callback.invoke(
-                newExtractorLink(
-                    "Animetosho",
-                    formattedTitleName,
-                    url = magnet,
-                    INFER_TYPE
-                ) {
-                    this.referer = ""
-                    this.quality = getIndexQuality(item.torrentName)
-                }
-            )
+    val parsedList = runCatching {
+        app.get(url, timeout = 10_000L).text.let { tryParseJson<Array<AnimetoshoItem>>(it) }?.toList()
+    }.getOrNull() ?: emptyList()
+    parsedList.sortedByDescending { it.seeders ?: 0L }.forEach { item ->
+        val magnet = item.magnetUri?.takeIf { it.isNotBlank() } ?: return@forEach
+        val torrentName = item.torrentName ?: item.title ?: "Animetosho"
+        val tags = RegexPatterns.TAGS_BRACKET.findAll(torrentName)
+            .map { match -> "[${match.groupValues[1]}]" }
+            .joinToString(" | ")
+        val sizeStr = item.totalSize?.takeIf { it > 0L }?.let { bytes ->
+            val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+            if (gb >= 1.0) "📦 %.2f GB".format(Locale.US, gb)
+            else "📦 %.0f MB".format(Locale.US, bytes / (1024.0 * 1024.0))
         }
+        val seeder = item.seeders ?: 0L
+        val formattedTitleName = listOfNotNull(
+            "Animetosho",
+            tags.takeIf { it.isNotBlank() },
+            sizeStr,
+            "Seeder: $seeder"
+        ).joinToString(" | ")
+
+        filtered.invoke(
+            newExtractorLink(
+                "Animetosho",
+                formattedTitleName,
+                url = magnet,
+                INFER_TYPE
+            ) {
+                this.referer = ""
+                this.quality = getIndexQuality(torrentName)
+            }
+        )
     }
 }
 
 suspend fun invokeTorrentioAnime(
-    mainUrl:String,
+    mainUrl: String,
     id: Int? = null,
     season: Int? = null,
     episode: Int? = null,
     filtered: (ExtractorLink) -> Unit
 ) {
-
-    val torrentioAPI:String = mainUrl
-    val url = if(season == null) {
+    if (id == null || id <= 0) return
+    val torrentioAPI: String = mainUrl
+    val url = if (season == null) {
         "$torrentioAPI/stream/movie/kitsu:$id.json"
-    }
-    else {
+    } else {
         "$torrentioAPI/stream/series/kitsu:$id:$episode.json"
     }
     val headers = mapOf(
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     )
-    val res = app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
-    res?.streams?.forEach { stream ->
-        val magnet = generateMagnetLink(stream.infoHash, stream.title ?: stream.name)
+    val res = runCatching {
+        app.get(url, headers = headers, timeout = 15_000L).text.let { tryParseJson<TorrentioResponse>(it) }
+    }.getOrNull() ?: return
+    res.streams.forEach { stream ->
+        val hash = stream.infoHash?.takeIf { it.isNotBlank() } ?: return@forEach
+        val magnet = generateMagnetLink(hash, stream.title ?: stream.name)
         val formattedTitleName = stream.title
             ?.let { title ->
                 val tags = RegexPatterns.TAGS_BRACKET.findAll(title)
                     .map { match -> "[${match.groupValues[1]}]" }
                     .joinToString(" | ")
+                val size = RegexPatterns.SIZE.find(title)
+                    ?.let { m -> "📦 ${m.groupValues[1].replace(',', '.')} ${m.groupValues[2].uppercase()}" }
                 val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.get(1) ?: "0"
-                val provider = RegexPatterns.PROVIDER_ESCAPE.find(title)?.groupValues?.get(1)?.trim() ?: "Unknown"
-                "Torrentio | $tags | Seeder: $seeder | Provider: $provider".trim()
+                val provider = RegexPatterns.PROVIDER.find(title)?.groupValues?.get(1)?.trim() ?: "Unknown"
+                listOfNotNull(
+                    "Torrentio",
+                    tags.takeIf { it.isNotBlank() },
+                    size,
+                    "Seeder: $seeder",
+                    "Provider: $provider"
+                ).joinToString(" | ")
             }
 
         filtered.invoke(
@@ -373,7 +427,9 @@ suspend fun invokeAIOStreamsDebian(
         "$base/stream/series/$id:$season:$episode.json"
     }
 
-    val res = app.get(url, timeout = 15_000L).text.let { tryParseJson<AIODebian>(it) } ?: return
+    val res = runCatching {
+        app.get(url, timeout = 15_000L).text.let { tryParseJson<AIODebian>(it) }
+    }.getOrNull() ?: return
 
     res.streams.forEach { stream ->
         val streamUrl = stream.url ?: return@forEach
@@ -511,9 +567,10 @@ suspend fun invokeTorrentsDB(
     id: String? = null,
     season: Int? = null,
     episode: Int? = null,
-    callback: (ExtractorLink) -> Unit
+    callback: (ExtractorLink) -> Unit,
+    filtered: (ExtractorLink) -> Unit
 ) {
-    if (id == null) return
+    if (id.isNullOrBlank()) return
 
     val url = if (season == null) "$mainUrl/stream/movie/$id.json"
     else "$mainUrl/stream/series/$id:$season:$episode.json"
@@ -523,21 +580,31 @@ suspend fun invokeTorrentsDB(
         "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     )
 
-    val response = app.get(url, headers = headers, timeout = 12_000L).text
-        .let { tryParseJson<TorrentsDBResponse>(it) } ?: return
+    val response = runCatching {
+        app.get(url, headers = headers, timeout = 12_000L).text
+            .let { tryParseJson<TorrentsDBResponse>(it) }
+    }.getOrNull() ?: return
 
     response.streams?.amap { stream ->
-
+        val hash = stream.infoHash?.takeIf { it.isNotBlank() } ?: return@amap
         val title = stream.title.orEmpty()
         val qualityMatch = RegexPatterns.QUALITY_2160_1080_720
             .find(title)?.value?.lowercase()
         val tags = RegexPatterns.QUALITY_FULL.findAll(title).map { it.value.uppercase() }.distinct().joinToString(" | ")
+        val size = RegexPatterns.SIZE.find(title)
+            ?.let { m -> "📦 ${m.groupValues[1].replace(',', '.')} ${m.groupValues[2].uppercase()}" }
         val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.getOrNull(1) ?: "0"
         val provider = RegexPatterns.PROVIDER.find(title)?.groupValues?.getOrNull(1)?.trim() ?: "Unknown"
-        val formattedTitle = "TorrentsDB | $tags | Seeder: $seeder | Provider: $provider"
-        val magnet = generateMagnetLink(stream.infoHash, stream.title ?: stream.name)
+        val formattedTitle = listOfNotNull(
+            "TorrentsDB",
+            tags.takeIf { it.isNotBlank() },
+            size,
+            "Seeder: $seeder",
+            "Provider: $provider"
+        ).joinToString(" | ")
+        val magnet = generateMagnetLink(hash, stream.title ?: stream.name)
 
-        callback.invoke(
+        filtered.invoke(
             newExtractorLink(
                 "TorrentsDB",
                 formattedTitle,
@@ -559,7 +626,7 @@ suspend fun invokeTorrentsDBAnime(
     callback: (ExtractorLink) -> Unit,
     filtered: (ExtractorLink) -> Unit
 ) {
-    if (id == null) return
+    if (id == null || id <= 0) return
 
     val url = if(season == null) {
         "$mainUrl/stream/movie/kitsu:$id.json"
@@ -573,19 +640,29 @@ suspend fun invokeTorrentsDBAnime(
         "User-Agent" to "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     )
 
-    val response = app.get(url, headers = headers, timeout = 12_000L).text
-        .let { tryParseJson<TorrentsDBResponse>(it) } ?: return
+    val response = runCatching {
+        app.get(url, headers = headers, timeout = 12_000L).text
+            .let { tryParseJson<TorrentsDBResponse>(it) }
+    }.getOrNull() ?: return
 
     response.streams?.amap { stream ->
-
+        val hash = stream.infoHash?.takeIf { it.isNotBlank() } ?: return@amap
         val title = stream.title.orEmpty()
         val qualityMatch = RegexPatterns.QUALITY_2160_1080_720
             .find(title)?.value?.lowercase()
         val tags = RegexPatterns.QUALITY_FULL.findAll(title).map { it.value.uppercase() }.distinct().joinToString(" | ")
+        val size = RegexPatterns.SIZE.find(title)
+            ?.let { m -> "📦 ${m.groupValues[1].replace(',', '.')} ${m.groupValues[2].uppercase()}" }
         val seeder = RegexPatterns.SEEDER.find(title)?.groupValues?.getOrNull(1) ?: "0"
         val provider = RegexPatterns.PROVIDER.find(title)?.groupValues?.getOrNull(1)?.trim() ?: "Unknown"
-        val formattedTitle = "TorrentsDB | $tags | Seeder: $seeder | Provider: $provider"
-        val magnet = generateMagnetLink(stream.infoHash, stream.title ?: stream.name)
+        val formattedTitle = listOfNotNull(
+            "TorrentsDB",
+            tags.takeIf { it.isNotBlank() },
+            size,
+            "Seeder: $seeder",
+            "Provider: $provider"
+        ).joinToString(" | ")
+        val magnet = generateMagnetLink(hash, stream.title ?: stream.name)
 
         filtered.invoke(
             newExtractorLink(
@@ -609,6 +686,7 @@ suspend fun invokeMeteorDebian(
     callback: (ExtractorLink) -> Unit,
     filtered: (ExtractorLink) -> Unit
 ) {
+    if (id.isNullOrBlank()) return
 
     val url = if (season == null) {
         "$mainUrl/stream/movie/$id.json"
@@ -616,30 +694,33 @@ suspend fun invokeMeteorDebian(
         "$mainUrl/stream/series/$id:$season:$episode.json"
     }
 
-    val res = app.get(url, timeout = 15_000L).text.let { tryParseJson<MeteorRoot>(it) }
+    val res = runCatching {
+        app.get(url, timeout = 15_000L).text.let { tryParseJson<MeteorRoot>(it) }
+    }.getOrNull() ?: return
 
-    res?.streams?.forEach { stream ->
+    res.streams?.forEach { stream ->
+        val fileUrl = stream.url?.takeIf { it.isNotBlank() } ?: return@forEach
+        val streamName = stream.name.orEmpty()
         // Lewati pseudo-stream error Meteor ("Meteor - Service unavailable" /
         // "Meteor - Invalid API key") — biasanya tidak punya field url
-        if (stream.url.isBlank() || stream.name.contains("unavailable", true) ||
-            stream.name.contains("invalid", true)
+        if (streamName.contains("unavailable", true) ||
+            streamName.contains("invalid", true)
         ) return@forEach
 
-        val fileUrl = stream.url
-
-        val size = stream.behaviorHints.videoSize?.let {
+        val desc = stream.description.orEmpty()
+        val size = stream.behaviorHints?.videoSize?.let {
             "%.1f GB".format(it / 1024.0 / 1024.0 / 1024.0)
         }
 
-        val name = stream.behaviorHints.filename ?: stream.description.substringAfter("📄 ").substringBefore("\n")
+        val name = stream.behaviorHints?.filename ?: desc.substringAfter("📄 ").substringBefore("\n")
 
         val formattedName = name
             .substringBeforeLast('.')
             .replace('.', ' ')
             .trim()
 
-        val resolution = RegexPatterns.RESOLUTION.find(stream.name)?.value
-        val audio = RegexPatterns.AUDIO_ICON.find(stream.description)?.groupValues?.getOrNull(1)
+        val resolution = RegexPatterns.RESOLUTION.find(streamName)?.value
+        val audio = RegexPatterns.AUDIO_ICON.find(desc)?.groupValues?.getOrNull(1)
 
         val parts = listOfNotNull(
             resolution?.let { "🎞 $it" },
@@ -648,7 +729,7 @@ suspend fun invokeMeteorDebian(
         )
 
         val cache = RegexPatterns.CACHE_BRACKET
-            .find(stream.name)
+            .find(streamName)
             ?.groupValues
             ?.getOrNull(1)
 
@@ -664,7 +745,7 @@ suspend fun invokeMeteorDebian(
                 INFER_TYPE
             ) {
                 referer = ""
-                quality = getIndexQuality(stream.name)
+                quality = getIndexQuality(streamName)
             }
         )
     }
@@ -676,40 +757,45 @@ suspend fun invokeMeteorAnimeDebian(
     id: Int? = null,
     episode: Int? = null,
     callback: (ExtractorLink) -> Unit,
-    filtered: (ExtractorLink) -> Unit
+    filtered: (ExtractorLink) -> Unit,
+    idPrefix: String = "kitsu"
 ) {
+    if (id == null || id <= 0) return
 
     val url = if (type == TvType.Movie) {
-        "$mainUrl/stream/movie/kitsu:$id.json"
+        "$mainUrl/stream/movie/$idPrefix:$id.json"
     } else {
-        "$mainUrl/stream/series/kitsu:$id:$episode.json"
+        "$mainUrl/stream/series/$idPrefix:$id:$episode.json"
     }
 
-    val res = app.get(url, timeout = 15_000L).text.let { tryParseJson<MeteorRoot>(it) }
+    val res = runCatching {
+        app.get(url, timeout = 15_000L).text.let { tryParseJson<MeteorRoot>(it) }
+    }.getOrNull() ?: return
 
-    res?.streams?.forEach { stream ->
+    res.streams?.forEach { stream ->
+        val fileUrl = stream.url?.takeIf { it.isNotBlank() } ?: return@forEach
+        val streamName = stream.name.orEmpty()
         // Lewati pseudo-stream error Meteor (lihat invokeMeteorDebian)
-        if (stream.url.isBlank() || stream.name.contains("unavailable", true) ||
-            stream.name.contains("invalid", true)
+        if (streamName.contains("unavailable", true) ||
+            streamName.contains("invalid", true)
         ) return@forEach
 
-        val fileUrl = stream.url
-
-        val size = stream.behaviorHints.videoSize?.let {
+        val desc = stream.description.orEmpty()
+        val size = stream.behaviorHints?.videoSize?.let {
             "%.1f GB".format(it / 1024.0 / 1024.0 / 1024.0)
         }
 
-        val name = stream.behaviorHints.filename
-            ?: stream.description.substringAfter("📄 ").substringBefore("\n")
+        val name = stream.behaviorHints?.filename
+            ?: desc.substringAfter("📄 ").substringBefore("\n")
 
         val formattedName = name
             .substringBeforeLast('.')
             .replace('.', ' ')
             .trim()
 
-        val resolution = RegexPatterns.RESOLUTION.find(stream.name)?.value
-        val audio = RegexPatterns.AUDIO_ICON.find(stream.description)?.groupValues?.getOrNull(1)
-        val cache = RegexPatterns.CACHE_BRACKET.find(stream.name)?.groupValues?.getOrNull(1)
+        val resolution = RegexPatterns.RESOLUTION.find(streamName)?.value
+        val audio = RegexPatterns.AUDIO_ICON.find(desc)?.groupValues?.getOrNull(1)
+        val cache = RegexPatterns.CACHE_BRACKET.find(streamName)?.groupValues?.getOrNull(1)
 
         val parts = listOfNotNull(
             resolution?.let { "🎞 $it" },
@@ -729,7 +815,7 @@ suspend fun invokeMeteorAnimeDebian(
                 INFER_TYPE
             ) {
                 referer = ""
-                quality = getIndexQuality(stream.name)
+                quality = getIndexQuality(streamName)
             }
         )
     }

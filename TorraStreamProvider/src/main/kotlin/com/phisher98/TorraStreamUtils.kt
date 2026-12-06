@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SubtitleHelper
+import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -219,7 +220,7 @@ data class TorrentsDBResponse(
 data class TorrentsDBStream(
     val name: String?,
     val title: String?,
-    val infoHash: String,
+    val infoHash: String? = null,
     val fileIdx: Int?,
     val behaviorHints: TorrentsDBBehaviorHints?,
     val sources: List<String>?
@@ -270,20 +271,28 @@ fun filteredCallback(
     }
 }
 
-// Verifikasi 2026-10 terhadap endpoint Meteor: layanan berikut diterima
-// (selain itu → "Service unavailable"), sedangkan Torrentio menerima semuanya
-// di bawah ini sebagai parameter debrid.
-val DEBRID_SERVICES = setOf(
+// Verifikasi 2026-10 terhadap endpoint Torrentio & Meteor: daftar layanan debrid
+// yang didukung masing-masing layanan.
+val TORRENTIO_SUPPORTED_DEBRID = setOf(
     "realdebrid", "premiumize", "alldebrid", "debridlink",
-    "easydebrid", "offcloud", "torbox", "put.io"
+    "easydebrid", "offcloud", "torbox", "put.io", "highway"
 )
 
-val METEOR_SUPPORTED_DEBRID = DEBRID_SERVICES - "put.io"
+val METEOR_SUPPORTED_DEBRID = setOf(
+    "realdebrid", "premiumize", "alldebrid", "debridlink",
+    "easydebrid", "offcloud", "torbox", "debrider", "pikpak", "stremthru"
+)
+
+val DEBRID_SERVICES = TORRENTIO_SUPPORTED_DEBRID + METEOR_SUPPORTED_DEBRID
 
 fun isDebridService(provider: String?): Boolean =
     provider?.lowercase() in DEBRID_SERVICES
 
-fun buildTorrentioApiUrl(sharedPref: SharedPreferences, mainUrl: String): String {
+fun buildTorrentioApiUrl(
+    sharedPref: SharedPreferences,
+    mainUrl: String,
+    includeDebrid: Boolean = true
+): String {
     val sort = sharedPref.getString("sort", "qualitysize")
     val languageOption = sharedPref.getString("language", "")
     val qualityFilter = sharedPref.getString("qualityfilter", "")
@@ -301,7 +310,7 @@ fun buildTorrentioApiUrl(sharedPref: SharedPreferences, mainUrl: String): String
     val limitStr = limit?.toIntOrNull()
     if (limitStr != null && limitStr in 1..999) params += "limit=$limitStr"
     if (!sizeFilter.isNullOrEmpty()) params += "sizefilter=$sizeFilter"
-    if (isDebridService(debridProvider) && !debridKey.isNullOrEmpty()) {
+    if (includeDebrid && debridProvider?.lowercase() in TORRENTIO_SUPPORTED_DEBRID && !debridKey.isNullOrEmpty()) {
         // Torrentio mengenali Put.io sebagai "putio", bukan "put.io"
         val debridParam = debridProvider?.lowercase()?.replace("put.io", "putio")
         params += "$debridParam=$debridKey"
@@ -319,15 +328,36 @@ fun buildMeteorUrl(sharedPref: SharedPreferences, baseUrl: String): String {
     val sizeFilter = sharedPref.getString("sizefilter", "0") ?: "0"
 
     val preferredLangs = if (languagesPref.isNotEmpty()) {
-        languagesPref.split(",").joinToString(",") { "\"${it.lowercase()}\"" }
+        languagesPref.split(",").filter { it.isNotBlank() }.map { it.lowercase() }
     } else {
-        "\"en\",\"multi\""
+        listOf("en", "multi")
     }
 
-    val jsonStr = """{"debridService":"${debridProvider.lowercase()}","debridApiKey":"$debridKey","cachedOnly":false,"removeTrash":true,"removeSamples":true,"removeAdult":false,"exclude3D":false,"enableSeaDex":false,"minSeeders":0,"maxResults":${limit.toIntOrNull() ?: 0},"maxResultsPerRes":0,"maxSize":${sizeFilter.toIntOrNull() ?: 0},"resolutions":[],"languages":{"preferred":[$preferredLangs],"required":[],"exclude":[]},"resultFormat":["title","quality","size","audio"],"sortOrder":["cached","resolution","quality","seeders","size","pack","language","seadex"]}"""
+    val config = mapOf(
+        "debridService" to debridProvider.lowercase(),
+        "debridApiKey" to debridKey,
+        "cachedOnly" to false,
+        "removeTrash" to true,
+        "removeSamples" to true,
+        "removeAdult" to false,
+        "exclude3D" to false,
+        "enableSeaDex" to false,
+        "minSeeders" to 0,
+        "maxResults" to (limit.toIntOrNull() ?: 0),
+        "maxResultsPerRes" to 0,
+        "maxSize" to (sizeFilter.toIntOrNull() ?: 0),
+        "resolutions" to emptyList<String>(),
+        "languages" to mapOf(
+            "preferred" to preferredLangs,
+            "required" to emptyList<String>(),
+            "exclude" to emptyList<String>()
+        ),
+        "resultFormat" to listOf("title", "quality", "size", "audio"),
+        "sortOrder" to listOf("cached", "resolution", "quality", "seeders", "size", "pack", "language", "seadex")
+    )
 
     val encoded = android.util.Base64.encodeToString(
-        jsonStr.toByteArray(),
+        config.toJson().toByteArray(),
         android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP
     )
 

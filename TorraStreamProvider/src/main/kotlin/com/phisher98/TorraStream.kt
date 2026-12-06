@@ -59,7 +59,7 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
         // Verifikasi 2026-10: feed.animetosho.xyz sekarang hanya 308-redirect ke
         // feed.animetosho.net (domain kanonik terkini). Pakai .net langsung.
         const val AnimetoshoAPI = "https://feed.animetosho.net"
-        const val TorrentioAnimeAPI = "https://torrentio.strem.fun/providers=nyaasi,tokyotosho,anidex%7Csort=seeders"
+        const val TorrentioAnimeAPI = "https://torrentio.strem.fun/providers=nyaasi,animetosho,tokyotosho,anidex,nekobt%7Csort=seeders"
         // CATATAN (verifikasi 2026-10): ThePirateBay+ addon (thepiratebay-plus.strem.fun)
         // dan Stremio addon TorBox (stremio.torbox.app / torbox.stremio.app) sudah
         // NXDOMAIN, sedangkan instance pengganti yang ada (TPB beamup, MediaFusion
@@ -91,9 +91,12 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
                         .toList()
                 }.getOrElse { emptyList() }
             }.flatten().toMutableSet()
-            cachedTrackers = fetched
-            trackersLastFetched = System.currentTimeMillis()
-            return fetched
+            if (fetched.isNotEmpty()) {
+                cachedTrackers = fetched
+                trackersLastFetched = System.currentTimeMillis()
+                return fetched
+            }
+            return cachedTrackers ?: emptySet()
         }
         const val Knaben = "https://knaben.org"
         private const val TorrentsDB = "https://torrentsdb.com"
@@ -155,6 +158,7 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
     }
 
     private fun Media.toSearchResponse(type: String? = null): SearchResponse? {
+        if (mediaType == "person") return null
         return newMovieSearchResponse(
             title ?: name ?: originalTitle ?: return null,
             Data(id = id, type = mediaType ?: type).toJson(),
@@ -169,12 +173,14 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
         val encodedQuery = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
-        return app.get(
-            "$tmdbAPI/search/multi?api_key=$apiKey&language=en-US&query=$encodedQuery&page=$page&include_adult=${settingsForProvider.enableAdult}",
-            timeout = 15_000L
-        ).text.let { tryParseJson<Results>(it) }?.results?.mapNotNull { media ->
-            media.toSearchResponse()
-        }?.toNewSearchResponseList()
+        return runCatching {
+            app.get(
+                "$tmdbAPI/search/multi?api_key=$apiKey&language=en-US&query=$encodedQuery&page=$page&include_adult=${settingsForProvider.enableAdult}",
+                timeout = 15_000L
+            ).text.let { tryParseJson<Results>(it) }?.results?.mapNotNull { media ->
+                media.toSearchResponse()
+            }?.toNewSearchResponseList()
+        }.getOrNull()
     }
 
 
@@ -248,7 +254,7 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
                         app.get("$tmdbAPI/$mediaType/${data.id}/season/${season.seasonNumber}?api_key=$apiKey", timeout = 15_000L).text
                             .let { tryParseJson<MediaDetailEpisodes>(it) }?.episodes?.map { eps ->
                                 newEpisode(LoadData(
-                                    res.title,
+                                    title,
                                     year,
                                     isAnime,
                                     res.external_ids?.imdb_id,
@@ -317,7 +323,8 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
                 }
 
                 return newAnimeLoadResponse(title, url, TvType.Anime) {
-                    addEpisodes(DubStatus.Subbed, buildEpisodeList(isDub = false))
+                    val animeEpisodes = if (animeVideos.isNotEmpty()) buildEpisodeList(isDub = false) else episodes
+                    addEpisodes(DubStatus.Subbed, animeEpisodes)
                     this.posterUrl = poster
                     this.backgroundPosterUrl = bgPoster
                     try { this.logoUrl = logoUrl } catch(_:Throwable){}
@@ -397,9 +404,11 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
         var episode = dataObj.episode
         val id = dataObj.imdbId
         val year = dataObj.year
-        val anijson = dataObj.aniZipJson ?: runCatching {
-            app.get("https://api.ani.zip/mappings?imdb_id=$id", timeout = 10_000L).text
-        }.getOrNull().orEmpty()
+        val anijson = dataObj.aniZipJson ?: if (isAnime && !id.isNullOrBlank()) {
+            runCatching {
+                app.get("https://api.ani.zip/mappings?imdb_id=$id", timeout = 10_000L).text
+            }.getOrNull().orEmpty()
+        } else ""
         val aniData = tryParseJson<AniZipData>(anijson)
         val mappings = aniData?.mappings
         val kitsuId = mappings?.kitsuId
@@ -412,38 +421,41 @@ class TorraStream(private val sharedPref: SharedPreferences) : TmdbProvider() {
         val anidbEid = getAnidbEid(anijson, episode) ?: 0
 
         val torrentioapiUrl = buildTorrentioApiUrl(sharedPref, mainUrl)
+        val nonDebridTorrentioUrl = buildTorrentioApiUrl(sharedPref, mainUrl, includeDebrid = false)
         val meteorUrl = buildMeteorUrl(sharedPref, Meteorfortheweebs)
         val filtered = filteredCallback(sharedPref, callback)
         val debrid = provider?.lowercase()
-
-        if (isDebridService(provider) && !key.isNullOrEmpty()) {
-            runAllAsync(
-                { invokeTorrentioDebian(torrentioapiUrl, id, season, episode, callback, filtered) },
-                { if (debrid != null && debrid in METEOR_SUPPORTED_DEBRID) invokeMeteorDebian(meteorUrl, id, season, episode, callback, filtered) }
-            )
-        }
+        val knabenTitle = dataObj.jpTitle?.takeIf { it.isNotBlank() } ?: title
 
         when {
+            isDebridService(provider) && !key.isNullOrEmpty() -> {
+                runAllAsync(
+                    { if (debrid != null && debrid in TORRENTIO_SUPPORTED_DEBRID) invokeTorrentioDebian(torrentioapiUrl, id, season, episode, callback, filtered) },
+                    { if (debrid != null && debrid in METEOR_SUPPORTED_DEBRID) invokeMeteorDebian(meteorUrl, id, season, episode, callback, filtered) },
+                    { invokeSubtitleAPI(id, season, episode, subtitleCallback) }
+                )
+            }
             provider == "AIO Streams" && !key.isNullOrEmpty() -> {
                 runAllAsync(
-                    { invokeAIOStreamsDebian(key, id, season, episode, callback, filtered) }
+                    { invokeAIOStreamsDebian(key, id, season, episode, callback, filtered) },
+                    { invokeSubtitleAPI(id, season, episode, subtitleCallback) }
                 )
             }
             else -> {
-                if (dataObj.isAnime) {
+                if (isAnime) {
                     runAllAsync(
-                        { invokeTorrentio(torrentioapiUrl, id, season, episode, callback, filtered) },
-                        { invokeAnimetosho(anidbEid, callback) },
+                        { invokeTorrentio(nonDebridTorrentioUrl, id, season, episode, callback, filtered) },
+                        { invokeAnimetosho(anidbEid, filtered) },
                         { if (kitsuId != null) invokeTorrentioAnime(TorrentioAnimeAPI, kitsuId, season, episode, filtered) },
                         { if (kitsuId != null) invokeTorrentsDBAnime(TorrentsDB, kitsuId, season, episode, callback, filtered) },
-                        { invokeKnaben(Knaben, isAnime, title, year, season, episode, callback, filtered) },
+                        { invokeKnaben(Knaben, isAnime, knabenTitle, year, season, episode, callback, filtered) },
                         { invokeSubtitleAPI(id, season, episode, subtitleCallback) }
                     )
                 } else {
                     runAllAsync(
-                        { invokeTorrentio(torrentioapiUrl, id, season, episode, callback, filtered) },
-                        { invokeTorrentsDB(TorrentsDB, id, season, episode, callback) },
-                        { invokeKnaben(Knaben, isAnime, title, year, season, episode, callback, filtered) },
+                        { invokeTorrentio(nonDebridTorrentioUrl, id, season, episode, callback, filtered) },
+                        { invokeTorrentsDB(TorrentsDB, id, season, episode, callback, filtered) },
+                        { invokeKnaben(Knaben, isAnime, knabenTitle, year, season, episode, callback, filtered) },
                         { invokeSubtitleAPI(id, season, episode, subtitleCallback) }
                     )
                 }
@@ -476,7 +488,7 @@ data class AniZipData(
     val mappings: AniZipMappings? = null
 )
 data class AniZipMappings(
-    val kitsuId: Int? = null,
+    @param:JsonProperty("kitsu_id") val kitsuId: Int? = null,
     val type: String? = null,
     @param:JsonProperty("imdb_id") val imdbId: String? = null
 )

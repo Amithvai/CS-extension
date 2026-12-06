@@ -1,51 +1,53 @@
 package com.phisher98
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 
 
 data class SubtitlesAPI(
-    val subtitles: List<Subtitle1>,
-    val cacheMaxAge: Long,
+    val subtitles: List<Subtitle1>? = emptyList(),
+    val cacheMaxAge: Long? = null,
 )
 
 data class Subtitle1(
-    val id: String,
-    val url: String,
+    val id: String? = null,
+    val url: String? = null,
     @param:JsonProperty("SubEncoding")
-    val subEncoding: String,
-    val lang: String,
-    val m: String,
-    val g: String,
+    val subEncoding: String? = null,
+    val lang: String? = null,
+    val m: String? = null,
+    val g: String? = null,
 )
 
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class AnimetoshoItem(
-    val id: Long,
-    val title: String,
-    val link: String,
-    val timestamp: Long,
-    val status: String,
-    val toshoId: Long?,
-    val nyaaId: Long,
-    val nyaaSubdom: Any?,
-    val anidexId: Any?,
-    val torrentUrl: String,
-    val torrentName: String,
-    val infoHash: String,
-    val infoHashV2: Any?,
-    val magnetUri: String,
-    val seeders: Long,
-    val leechers: Long,
-    val torrentDownloadedCount: Long,
-    val trackerUpdated: Long?,
-    val nzbUrl: String,
-    val totalSize: Long,
-    val numFiles: Long,
-    val anidbAid: Long,
-    val anidbEid: Long,
-    val anidbFid: Long?,
-    val articleUrl: Any?,
-    val articleTitle: Any?,
-    val websiteUrl: String?
+    val id: Long? = null,
+    val title: String? = null,
+    val link: String? = null,
+    val timestamp: Long? = null,
+    val status: String? = null,
+    @param:JsonProperty("tosho_id") val toshoId: Long? = null,
+    @param:JsonProperty("nyaa_id") val nyaaId: Long? = null,
+    @param:JsonProperty("nyaa_subdom") val nyaaSubdom: Any? = null,
+    @param:JsonProperty("anidex_id") val anidexId: Any? = null,
+    @param:JsonProperty("torrent_url") val torrentUrl: String? = null,
+    @param:JsonProperty("torrent_name") val torrentName: String? = null,
+    @param:JsonProperty("info_hash") val infoHash: String? = null,
+    @param:JsonProperty("info_hash_v2") val infoHashV2: Any? = null,
+    @param:JsonProperty("magnet_uri") val magnetUri: String? = null,
+    val seeders: Long? = null,
+    val leechers: Long? = null,
+    @param:JsonProperty("torrent_downloaded_count") val torrentDownloadedCount: Long? = null,
+    @param:JsonProperty("tracker_updated") val trackerUpdated: Long? = null,
+    @param:JsonProperty("nzb_url") val nzbUrl: String? = null,
+    @param:JsonProperty("total_size") val totalSize: Long? = null,
+    @param:JsonProperty("num_files") val numFiles: Long? = null,
+    @param:JsonProperty("anidb_aid") val anidbAid: Long? = null,
+    @param:JsonProperty("anidb_eid") val anidbEid: Long? = null,
+    @param:JsonProperty("anidb_fid") val anidbFid: Long? = null,
+    @param:JsonProperty("article_url") val articleUrl: Any? = null,
+    @param:JsonProperty("article_title") val articleTitle: Any? = null,
+    @param:JsonProperty("website_url") val websiteUrl: String? = null
 )
 
 data class AIODebian(
@@ -107,12 +109,13 @@ data class ParsedFile(
 
 data class LoadData(
     val title: String? = null,
-    val year: Int? =null,
+    val year: Int? = null,
     val isAnime: Boolean = false,
     val imdbId: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     val aniZipJson: String? = null,
+    val jpTitle: String? = null,
 )
 
 data class Data(
@@ -383,17 +386,17 @@ data class LinkData(
 )
 
 data class MeteorRoot(
-    val streams: List<MeteorStream>?
+    val streams: List<MeteorStream>? = null
 )
 
 data class MeteorStream(
-    val name: String,
-    val description: String,
-    val url: String,
-    val behaviorHints: MeteorHints
+    val name: String? = null,
+    val description: String? = null,
+    val url: String? = null,
+    val behaviorHints: MeteorHints? = null
 )
 
 data class MeteorHints(
-    val filename: String?,
-    val videoSize: Long?
+    val filename: String? = null,
+    val videoSize: Long? = null
 )

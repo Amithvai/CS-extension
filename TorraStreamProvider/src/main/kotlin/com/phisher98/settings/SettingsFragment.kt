@@ -59,11 +59,11 @@ class SettingsFragment(
         // ===== PROVIDERS =====
         val providerTextView = root.findView<TextView>("providers_spinner")
         val providers = listOf(
-            "YTS", "EZTV", "RARBG", "1337x", "ThePirateBay", "KickassTorrents",
-            "TorrentGalaxy", "MagnetDL", "HorribleSubs", "NyaaSi", "TokyoTosho",
-            "AniDex", "nekoBT", "Rutor", "Rutracker", "Comando", "BluDV",
-            "MicoLeaoDublado", "Torrent9", "ilCorSaRoNeRo", "MejorTorrent",
-            "Wolfmax4k", "Cinecalidad", "BestTorrents"
+            "YTS", "EZTV", "RARBG", "1337x", "EXT", "ThePirateBay", "KickassTorrents",
+            "TorrentGalaxy", "UIndex", "Knaben", "MagnetDL", "HorribleSubs", "NyaaSi",
+            "AnimeTosho", "TokyoTosho", "AniDex", "nekoBT", "Rutor", "Rutracker",
+            "Comando", "BluDV", "MicoLeaoDublado", "Torrent9", "ilCorSaRoNeRo",
+            "MejorTorrent", "Wolfmax4k", "Cinecalidad", "BestTorrents"
         )
         val selectedProviders = BooleanArray(providers.size)
         sharedPref.getString("provider", "")?.split(",")?.forEach { saved ->
@@ -208,7 +208,8 @@ class SettingsFragment(
         val debridSpinner = root.findView<Spinner>("debrid_provider_spinner")
         val debridProviders = listOf(
             "None", "RealDebrid", "Premiumize", "AllDebrid", "DebridLink",
-            "EasyDebrid", "Offcloud", "TorBox", "Put.io", "AIO Streams"
+            "EasyDebrid", "Offcloud", "TorBox", "Put.io", "HighWay",
+            "Debrider", "PikPak", "StremThru", "AIO Streams"
         )
         debridSpinner.adapter =
             ArrayAdapter(requireContext(), android.R.layout.simple_spinner_item, debridProviders).also {

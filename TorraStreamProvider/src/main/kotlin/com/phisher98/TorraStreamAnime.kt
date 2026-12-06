@@ -72,10 +72,21 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
         return this.toJson()
     }
 
-    private suspend fun anilistAPICall(query: String): AnilistAPIResponse? {
-        val data = mapOf("query" to query)
+    private suspend fun anilistAPICall(
+        query: String,
+        variables: Map<String, Any?>? = null
+    ): AnilistAPIResponse? {
+        val body = if (variables != null) {
+            mapOf("query" to query, "variables" to variables)
+                .toJson()
+                .toRequestBody(RequestBodyTypes.JSON.toMediaTypeOrNull())
+        } else null
         val test = runCatching {
-            app.post(apiUrl, headers = headerJSON, data = data, timeout = 15_000L)
+            if (body != null) {
+                app.post(apiUrl, headers = headerJSON, requestBody = body, timeout = 15_000L)
+            } else {
+                app.post(apiUrl, headers = headerJSON, data = mapOf("query" to query), timeout = 15_000L)
+            }
         }.getOrNull() ?: return null
         return runCatching {
             test.text.let { tryParseJson<AnilistAPIResponse>(it) }
@@ -103,12 +114,18 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
         return data to hasNextPage
     }
     private val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+    private val currentSeason = when (Calendar.getInstance().get(Calendar.MONTH)) {
+        in 0..2 -> "WINTER"
+        in 3..5 -> "SPRING"
+        in 6..8 -> "SUMMER"
+        else -> "FALL"
+    }
 
     override val mainPage =
         mainPageOf(
             "query (\$page: Int = ###, \$sort: [MediaSort] = [TRENDING_DESC, POPULARITY_DESC], \$isAdult: Boolean = $isAdult) { Page(page: \$page, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(sort: \$sort, isAdult: \$isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters averageScore title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }" to
                     "Trending Now",
-            "query (\$page: Int = ###, \$seasonYear: Int = $currentYear, \$sort: [MediaSort] = [TRENDING_DESC, POPULARITY_DESC], \$isAdult: Boolean = $isAdult) { Page(page: \$page, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(sort: \$sort, seasonYear: \$seasonYear, season: SPRING, isAdult: \$isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters averageScore title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }" to
+            "query (\$page: Int = ###, \$seasonYear: Int = $currentYear, \$sort: [MediaSort] = [TRENDING_DESC, POPULARITY_DESC], \$isAdult: Boolean = $isAdult) { Page(page: \$page, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(sort: \$sort, seasonYear: \$seasonYear, season: $currentSeason, isAdult: \$isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters averageScore title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }" to
                     "Popular This Season",
             "query (\$page: Int = ###, \$sort: [MediaSort] = [POPULARITY_DESC], \$isAdult: Boolean = $isAdult) { Page(page: \$page, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(sort: \$sort, isAdult: \$isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters averageScore title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }" to
                     "All Time Popular",
@@ -119,7 +136,8 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
 
     override suspend fun search(query: String): List<SearchResponse>? {
         val res = anilistAPICall(
-            "query (\$search: String = \"$query\") { Page(page: 1, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(search: \$search, isAdult: $isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }"
+            "query (\$search: String) { Page(page: 1, perPage: $mediaLimit) { pageInfo { total perPage currentPage lastPage hasNextPage } media(search: \$search, isAdult: $isAdult, type: ANIME) { id idMal season seasonYear format episodes chapters averageScore title { english romaji } coverImage { extraLarge large medium } synonyms nextAiringEpisode { timeUntilAiring episode } } } }",
+            variables = mapOf("search" to query)
         )
         return res?.data?.page?.media?.map { it.toSearchResponse() }
     }
@@ -133,7 +151,7 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
                     false
                 )
             val homePageList =
-                repo.library().getOrThrow()?.allLibraryLists.orEmpty().mapNotNull {
+                runCatching { repo.library().getOrNull() }.getOrNull()?.allLibraryLists.orEmpty().mapNotNull {
                     if (it.items.isEmpty()) return@mapNotNull null
                     val libraryName =
                         it.name.asString(activity ?: return@mapNotNull null)
@@ -150,14 +168,12 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
         val id = url.removeSuffix("/").substringAfterLast("/")
         val data = runCatching {
             anilistAPICall(
-                "query (\$id: Int = $id) { Media(id: \$id, type: ANIME) { id title { romaji english } startDate { year } genres description averageScore status bannerImage coverImage { extraLarge large medium } bannerImage episodes format nextAiringEpisode { episode } airingSchedule { nodes { episode } } recommendations { edges { node { id mediaRecommendation { id title { romaji english } coverImage { extraLarge large medium } } } } } } }"
+                "query (\$id: Int = $id) { Media(id: \$id, type: ANIME) { id idMal title { romaji english } startDate { year } genres description averageScore status bannerImage coverImage { extraLarge large medium } episodes format nextAiringEpisode { episode } airingSchedule { nodes { episode } } recommendations { edges { node { id mediaRecommendation { id title { romaji english } coverImage { extraLarge large medium } } } } } } }"
             )?.data?.media
         }.getOrNull() ?: return null
 
-        val anititle = data.getTitle()
-        val aniyear = data.startDate.year
-        val anitype = if (data.format?.contains("MOVIE", ignoreCase = true) == true) TvType.AnimeMovie else TvType.TvSeries
-        val ids = tmdbToAnimeId(anititle, aniyear, anitype)
+        val aniId = id.toIntOrNull() ?: data.id
+        val ids = AniIds(aniId, data.idMal)
         val posterurl = data.coverImage.extraLarge
         val backgroundUrl = data.bannerImage
 
@@ -217,7 +233,7 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
 
         return if (data.format?.contains("Movie",ignoreCase = true) == true) {
             newMovieLoadResponse(data.getTitle(), url, TvType.AnimeMovie, href) {
-                addAniListId(id.toInt())
+                id.toIntOrNull()?.let { addAniListId(it) }
                 addMalId(ids.idMal)
                 this.year = data.startDate.year
                 this.plot = data.description
@@ -231,7 +247,7 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
             }
         } else {
             newAnimeLoadResponse(data.getTitle(), url, TvType.Anime) {
-                addAniListId(id.toInt())
+                id.toIntOrNull()?.let { addAniListId(it) }
                 addMalId(ids.idMal)
                 addEpisodes(DubStatus.Subbed, episodes)
                 this.year = data.startDate.year
@@ -305,21 +321,32 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
         // Knaben mengindeks rilisan nyaa/1337x yang umumnya memakai judul romaji
         val knabenTitle = mediaData.jpTitle?.takeIf { it.isNotBlank() } ?: mediaData.title
 
-        if (isDebridService(provider) && !key.isNullOrEmpty() && kitsuId != -1) {
-            runAllAsync(
-                { invokeTorrentioAnimeDebian(debianapiUrl, type, kitsuId, episode, callback, filtered) },
-                { if (debrid != null && debrid in METEOR_SUPPORTED_DEBRID) invokeMeteorAnimeDebian(meteorUrl, type, kitsuId, episode, callback, filtered) }
-            )
-        } else {
-            // AIO Streams memakai manifest URL sebagai key sehingga tidak
-            // kompatibel dengan id kitsu — fallback ke sumber non-debrid
-            runAllAsync(
-                { invokeAnimetosho(anidbEid, callback) },
-                { if (kitsuId != -1) invokeTorrentioAnimeType(TorrentioAnimeAPI, type, kitsuId, episode, filtered) },
-                { if (kitsuId != -1) invokeTorrentsDBAnime(TorrentsDB, kitsuId, if (type == TvType.Movie) null else 1, episode, callback, filtered) },
-                { invokeKnaben(Knaben, true, knabenTitle, mediaData.year, if (type == TvType.Movie) null else 1, episode, callback, filtered) },
-                { if (imdbId != null) invokeSubtitleAPI(imdbId, if (type == TvType.Movie) null else 1, episode, subtitleCallback) }
-            )
+        when {
+            isDebridService(provider) && !key.isNullOrEmpty() && (kitsuId != -1 || aniid != null) -> {
+                val meteorId = if (kitsuId != -1) kitsuId else aniid
+                val meteorPrefix = if (kitsuId != -1) "kitsu" else "anilist"
+                runAllAsync(
+                    { if (debrid != null && debrid in TORRENTIO_SUPPORTED_DEBRID && kitsuId != -1) invokeTorrentioAnimeDebian(debianapiUrl, type, kitsuId, episode, callback, filtered) },
+                    { if (debrid != null && debrid in METEOR_SUPPORTED_DEBRID) invokeMeteorAnimeDebian(meteorUrl, type, meteorId, episode, callback, filtered, meteorPrefix) },
+                    { if (!imdbId.isNullOrBlank()) invokeSubtitleAPI(imdbId, if (type == TvType.Movie) null else 1, episode, subtitleCallback) }
+                )
+            }
+            provider == "AIO Streams" && !key.isNullOrEmpty() && !imdbId.isNullOrBlank() -> {
+                val seasonNum = if (type == TvType.Movie) null else 1
+                runAllAsync(
+                    { invokeAIOStreamsDebian(key, imdbId, seasonNum, episode, callback, filtered) },
+                    { invokeSubtitleAPI(imdbId, seasonNum, episode, subtitleCallback) }
+                )
+            }
+            else -> {
+                runAllAsync(
+                    { invokeAnimetosho(anidbEid, filtered) },
+                    { if (kitsuId != -1) invokeTorrentioAnimeType(TorrentioAnimeAPI, type, kitsuId, episode, filtered) },
+                    { if (kitsuId != -1) invokeTorrentsDBAnime(TorrentsDB, kitsuId, if (type == TvType.Movie) null else 1, episode, callback, filtered) },
+                    { invokeKnaben(Knaben, true, knabenTitle, mediaData.year, if (type == TvType.Movie) null else 1, episode, callback, filtered) },
+                    { if (!imdbId.isNullOrBlank()) invokeSubtitleAPI(imdbId, if (type == TvType.Movie) null else 1, episode, subtitleCallback) }
+                )
+            }
         }
 
 
@@ -341,22 +368,23 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
 
         data class anilistMedia(
             @param:JsonProperty("id") val id: Int,
-            @param:JsonProperty("startDate") val startDate: StartDate,
-            @param:JsonProperty("episodes") val episodes: Int?,
+            @param:JsonProperty("idMal") val idMal: Int? = null,
+            @param:JsonProperty("startDate") val startDate: StartDate = StartDate(),
+            @param:JsonProperty("episodes") val episodes: Int? = null,
             @param:JsonProperty("title") val title: Title,
-            @param:JsonProperty("season") val season: String?,
-            @param:JsonProperty("genres") val genres: List<String>,
-            @param:JsonProperty("averageScore") val averageScore: Int,
-            @param:JsonProperty("status") val status: String,
-            @param:JsonProperty("description") val description: String?,
+            @param:JsonProperty("season") val season: String? = null,
+            @param:JsonProperty("genres") val genres: List<String>? = emptyList(),
+            @param:JsonProperty("averageScore") val averageScore: Int? = null,
+            @param:JsonProperty("status") val status: String? = null,
+            @param:JsonProperty("description") val description: String? = null,
             @param:JsonProperty("coverImage") val coverImage: CoverImage,
-            @param:JsonProperty("bannerImage") val bannerImage: String?,
-            @param:JsonProperty("nextAiringEpisode") val nextAiringEpisode: SeasonNextAiringEpisode?,
-            @param:JsonProperty("airingSchedule") val airingSchedule: AiringScheduleNodes?,
-            @param:JsonProperty("recommendations") val recommendations: RecommendationConnection?,
-            @param:JsonProperty("format") val format: String?,
-            ) {
-            data class StartDate(@param:JsonProperty("year") val year: Int)
+            @param:JsonProperty("bannerImage") val bannerImage: String? = null,
+            @param:JsonProperty("nextAiringEpisode") val nextAiringEpisode: SeasonNextAiringEpisode? = null,
+            @param:JsonProperty("airingSchedule") val airingSchedule: AiringScheduleNodes? = null,
+            @param:JsonProperty("recommendations") val recommendations: RecommendationConnection? = null,
+            @param:JsonProperty("format") val format: String? = null,
+        ) {
+            data class StartDate(@param:JsonProperty("year") val year: Int? = null)
 
             data class AiringScheduleNodes(
                 @param:JsonProperty("nodes") val nodes: List<SeasonNextAiringEpisode>?
@@ -369,8 +397,7 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
             }
 
             fun getTitle(): String {
-                return title.english
-                    ?: title.romaji ?: throw Exception("Unable to calculate total episodes")
+                return title.english ?: title.romaji ?: ""
             }
 
             fun getCoverImage(): String? {
@@ -409,17 +436,17 @@ open class TorraStreamAnime(private val sharedPref: SharedPreferences) : MainAPI
 
     data class Media(
         @param:JsonProperty("id") val id: Int,
-        @param:JsonProperty("idMal") val idMal: Int?,
-        @param:JsonProperty("season") val season: String?,
-        @param:JsonProperty("seasonYear") val seasonYear: Int,
-        @param:JsonProperty("format") val format: String?,
-        @param:JsonProperty("averageScore") val averageScore: Int,
-        @param:JsonProperty("episodes") val episodes: Int,
+        @param:JsonProperty("idMal") val idMal: Int? = null,
+        @param:JsonProperty("season") val season: String? = null,
+        @param:JsonProperty("seasonYear") val seasonYear: Int? = null,
+        @param:JsonProperty("format") val format: String? = null,
+        @param:JsonProperty("averageScore") val averageScore: Int? = null,
+        @param:JsonProperty("episodes") val episodes: Int? = null,
         @param:JsonProperty("title") val title: Title,
-        @param:JsonProperty("description") val description: String?,
+        @param:JsonProperty("description") val description: String? = null,
         @param:JsonProperty("coverImage") val coverImage: CoverImage,
-        @param:JsonProperty("synonyms") val synonyms: List<String>,
-        @param:JsonProperty("nextAiringEpisode") val nextAiringEpisode: SeasonNextAiringEpisode?,
+        @param:JsonProperty("synonyms") val synonyms: List<String>? = emptyList(),
+        @param:JsonProperty("nextAiringEpisode") val nextAiringEpisode: SeasonNextAiringEpisode? = null,
     )
 
     private suspend fun tmdbToAnimeId(title: String?, year: Int?, type: TvType): AniIds {
