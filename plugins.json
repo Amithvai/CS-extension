@@ -160,10 +160,10 @@
   },
   {
     "iconUrl": "https://new39.ngefilm.site/wp-content/uploads/2023/08/cropped-imageedit_8_4481000408-60x60.png",
-    "fileHash": "sha256-7696b0c2276b6ca6ee11e039e31dd6d9aa8087a29b6b9e3b5e3ab7e84cd774ae",
+    "fileHash": "sha256-7293af7b29b0e093648d14853ac8a908a851b2d3e5a31666cc1d993f639525a2",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 43003,
+    "fileSize": 61673,
     "status": 1,
     "language": "id",
     "authors": [
@@ -174,7 +174,7 @@
       "TvSeries",
       "Movie"
     ],
-    "version": 12,
+    "version": 13,
     "internalName": "NgeFilm21Provider",
     "description": "NgeFilm21 \u2014 Streaming Movie and TV Series",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/NgeFilm21Provider.cs3",
