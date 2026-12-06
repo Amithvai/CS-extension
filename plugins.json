@@ -112,11 +112,11 @@
     "name": "KisskhProvider"
   },
   {
-    "iconUrl": "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://klikxxi.shop&size=%size%",
-    "fileHash": "sha256-5fadc73a02a94a2758060a53cb2611781a6c1c7c5e9838510ab99a5a41293708",
+    "iconUrl": "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://klikxxi.app&size=%size%",
+    "fileHash": "sha256-785998a1e4c119a20c08515d5817e6b451d5034b253b31a368c76708663e022c",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 33430,
+    "fileSize": 42951,
     "status": 1,
     "language": "id",
     "authors": [
@@ -127,7 +127,7 @@
       "TvSeries",
       "Movie"
     ],
-    "version": 11,
+    "version": 13,
     "internalName": "KlikxxiProvider",
     "description": "KlikXXI \u2014 Streaming Movie and TV Series",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/KlikxxiProvider.cs3",
