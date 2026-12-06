@@ -11,6 +11,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val IMAGE_SIZE_REGEX = Regex("-\\d+x\\d+(?=\\.(webp|jpg|jpeg|png))", RegexOption.IGNORE_CASE)
 
@@ -79,19 +80,25 @@ class KlikxxiProvider : MainAPI() {
         private const val SEL_EPISODE_LINK = "div.gmr-season-episodes a, .episode-list a, .gmr-listseries a"
         private const val SEL_PLAYER_ID = "div#muvipro_player_content_id, input#post_id"
         private const val SEL_TAB_CONTENT = "div.tab-content-ajax, .tab-pane"
+        private const val PAGE_SIZE = 24
         private val QUALITY_CLASS_REGEX = Regex("hd|sd|cam|ts|hdts|hdts2|hdrip|webrip|bluray|brrip|fhd|uhd|4k", RegexOption.IGNORE_CASE)
         private val DIGIT_REGEX = Regex("(\\d+)")
-        private val EPISODE_NUM_REGEX = Regex("(?:E(?:p(?:isode)?)?|Episode|Ep\\.?)\\s*(\\d+)", RegexOption.IGNORE_CASE)
+        private val EPISODE_NUM_REGEX = Regex("(?:Episode|Eps\\.?|Ep\\.?|E)\\s*(\\d+)", RegexOption.IGNORE_CASE)
 
         /** Domain mirror KlikXXI, urutan prioritas.
-         * klikxxi.me (lama) sekarang 301 → klikxxi.shop. */
+         * klikxxi.app adalah canonical (canonical/og:url di semua halaman).
+         * klikxxi.shop kini 301 → klikxxi.app/ (homepage) untuk SEMUA path,
+         * sehingga tidak bisa dipakai sebagai domain utama lagi. */
         private val domains = listOf(
-            "https://klikxxi.shop",
+            "https://klikxxi.app",
             "https://klikxxi.me",
+            "https://klikxxi.shop",
         )
 
         /** Domain lama/baru untuk normalisasi URL tersimpan */
-        private val KNOWN_HOSTS = listOf("klikxxi.me", "klikxxi.shop", "klikxxi.fit")
+        private val KNOWN_HOSTS = listOf(
+            "klikxxi.app", "klikxxi.me", "klikxxi.shop", "klikxxi.fit"
+        )
 
         private val deadDomains = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private const val DEAD_TTL_MS = 10 * 60 * 1000L
@@ -140,6 +147,11 @@ class KlikxxiProvider : MainAPI() {
         "category/science-fiction/page/%d/" to "Sci-Fi",
         "category/thriller/page/%d/" to "Thriller",
         "category/war/page/%d/" to "War",
+        "category/western-series/page/%d/" to "Europe Series",
+        "category/india-series/page/%d/" to "India Series",
+        "category/dracin/page/%d/" to "Dracin",
+        "category/cartoon/page/%d/" to "Cartoon",
+        "category/viva-group/page/%d/" to "Viva Group",
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -162,27 +174,70 @@ class KlikxxiProvider : MainAPI() {
         val items = document.select(SEL_ARTICLE)
             .mapNotNull { it.toSearchResult() }
 
-        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
+        return newHomePageResponse(request.name, items, hasNext = items.size >= PAGE_SIZE)
     }
+
+    /**
+     * Deteksi redirect "diam-diam" ke homepage: klikxxi.shop membalas 200 dengan
+     * konten homepage untuk SEMUA path. Tanpa pengecekan ini, pencarian/kategori/
+     * detail selalu tampil sebagai daftar film terbaru dan fallback mirror tidak jalan.
+     */
+    private fun isHomepageRedirect(requested: String, finalUrl: String?, doc: Document): Boolean {
+        if (finalUrl.isNullOrBlank()) return false
+        val req = runCatching { URI(requested) }.getOrNull() ?: return false
+        val final = runCatching { URI(finalUrl) }.getOrNull() ?: return false
+        val requestedPath = req.path?.trim('/').orEmpty()
+        val finalPath = final.path?.trim('/').orEmpty()
+        val requestedQuery = req.query.orEmpty()
+        val finalQuery = final.query.orEmpty()
+
+        val lostTarget = (requestedPath.isNotBlank() || requestedQuery.isNotBlank()) &&
+            finalPath.isEmpty() && finalQuery.isEmpty()
+
+        return lostTarget && doc.selectFirst(".home-widget") != null
+    }
+
+    /** Ganti host di authority URL secara aman tanpa menyentuh path/query. */
+    private fun replaceHost(url: String, oldHost: String, newHost: String): String =
+        url.replace("://$oldHost", "://$newHost")
 
     /** Fetch dokumen dengan fallback multi-domain + negative cache */
     private suspend fun fetchDocument(url: String): Document? {
-        val host = hostOf(url)
-        if (!isDead(host)) {
-            runCatching { app.get(url, timeout = 15_000L).document }.getOrNull()?.let { return it }
-            markDead(host)
-        }
+        val host = hostOf(url) ?: return null
+
+        fetchOnce(url, host)?.let { return it }
+
         for (domain in domains) {
             val mirrorHost = hostOf(domain) ?: continue
             if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = url.replace(host ?: "", mirrorHost)
-            val doc = runCatching { app.get(mirrorUrl, timeout = 15_000L).document }.getOrNull()
-            if (doc != null) {
+            val mirrorUrl = replaceHost(url, host, mirrorHost)
+            fetchOnce(mirrorUrl, mirrorHost)?.let {
                 mainUrl = domain
-                return doc
+                return it
             }
-            markDead(mirrorHost)
         }
+        return null
+    }
+
+    private suspend fun fetchOnce(url: String, host: String): Document? {
+        if (isDead(host)) return null
+        val response = runCatching { app.get(url, timeout = 15_000L) }.getOrNull()
+        if (response == null) {
+            markDead(host)
+            return null
+        }
+
+        if (!response.isSuccessful) {
+            // 404/4xx (kecuali 403/429) menandakan halaman tidak ada, jangan blacklist domain.
+            if (response.code >= 500 || response.code == 403 || response.code == 429) {
+                markDead(host)
+            }
+            return null
+        }
+
+        val doc = response.document
+        if (!isHomepageRedirect(url, response.url, doc)) return doc
+        markDead(host)
         return null
     }
 
@@ -210,13 +265,21 @@ class KlikxxiProvider : MainAPI() {
             "img.wp-post-image, img.attachment-large, img.attachment-medium, img[itemprop=image]"
         )?.getPosterImageUrl()?.let { fixUrl(it) }
             ?.ifBlank {
-                attr("data-bg")?.let { fixUrl(it) }
+                val bg = attr("data-bg")
+                if (bg.isBlank()) null else fixUrl(bg)
             }
 
         val quality = extractQuality()
         val typeText = selectFirst(".gmr-posttype-item, .post-type, .movie-type")?.text()?.trim()
         val ratingText = selectFirst("div.gmr-rating-item, .rating, .imdb-rating")?.ownText()?.trim()
-        val isSeries = typeText.equals("TV Show", ignoreCase = true) || selectFirst(".tv-series, .series-type") != null
+        // Widget homepage (div.gmr-item-modulepost) tidak punya .gmr-posttype-item,
+        // jadi tipe diambil dari judul widget/URL.
+        val widgetTitle = closest(".home-widget")
+            ?.selectFirst("h3.homemodule-title")?.text().orEmpty()
+        val isSeries = typeText.equals("TV Show", ignoreCase = true) ||
+            selectFirst(".tv-series, .series-type") != null ||
+            widgetTitle.contains("series", ignoreCase = true) ||
+            href.contains("/tv/") || href.contains("/eps/")
 
         return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
@@ -245,6 +308,10 @@ class KlikxxiProvider : MainAPI() {
         val document = fetchDocument("$mainUrl/?s=$encodedQuery") ?: return emptyList()
         return document.select(SEL_ARTICLE)
             .mapNotNull { it.toSearchResult() }
+            .filterNot { res ->
+                res.url.contains("/eps/", ignoreCase = true) ||
+                    res.name.contains("batch", ignoreCase = true)
+            }
     }
 
     private fun Element.toRecommendResult(): SearchResponse? {
@@ -258,8 +325,10 @@ class KlikxxiProvider : MainAPI() {
         )?.getPosterImageUrl()?.let { fixUrl(it) }
         
         val typeText = selectFirst(".gmr-posttype-item, .post-type, .movie-type")?.text()?.trim()
-        val isSeries = typeText.equals("TV Show", ignoreCase = true) || selectFirst(".tv-series, .series-type") != null
-        
+        val isSeries = typeText.equals("TV Show", ignoreCase = true) ||
+            selectFirst(".tv-series, .series-type") != null ||
+            href.contains("/tv/") || href.contains("/eps/")
+
         return if (isSeries) {
             newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
                 this.posterUrl = posterUrl
@@ -274,9 +343,7 @@ class KlikxxiProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         val safeUrl = normalizeUrl(url)
         val document = fetchDocument(safeUrl)
-            ?: return newMovieLoadResponse("Error", safeUrl, TvType.Movie, safeUrl) {
-                this.plot = "Failed to load page: network error"
-            }
+            ?: throw ErrorLoadingException("Gagal memuat halaman KlikXXI. Coba lagi beberapa saat kemudian.")
 
         val title = cleanTitle(document.selectFirst(SEL_TITLE)?.text())
 
@@ -289,11 +356,11 @@ class KlikxxiProvider : MainAPI() {
 
         val tags = document.select("strong:contains(Genre) ~ a, .post-categories a, .movie-genres a").eachText()
 
-        val year = document
-            .select("div.gmr-moviedata strong:contains(Year:) > a, .release-date time, [itemprop=datePublished]")
-            .text()
-            .takeIf { it.matches(Regex("\\d{4}")) }
-            ?.toIntOrNull()
+        val yearRaw = document.selectFirst("div.gmr-moviedata strong:contains(Year) ~ a")?.text()
+            ?: document.selectFirst("[itemprop=dateCreated], [itemprop=datePublished], .release-date time")?.attr("datetime")
+            ?: document.selectFirst("[itemprop=dateCreated], [itemprop=datePublished], .release-date time")?.text()
+            ?: ""
+        val year = Regex("\\b(?:19|20)\\d{2}\\b").find(yearRaw)?.value?.toIntOrNull()
 
         val trailer = document
             .selectFirst("ul.gmr-player-nav li a.gmr-trailer-popup, .trailer-link a")
@@ -347,7 +414,10 @@ class KlikxxiProvider : MainAPI() {
         val allEpisodes = mutableListOf<Episode>()
 
         seasonBlocks.forEach { block ->
-            val seasonTitle = block.selectFirst("h3.season-title, .season-name, h2")?.text()?.trim()
+            val seasonTitle = block
+                .selectFirst("h3.season-title, .season-name, h2, strong.gmr-season-block-title, .gmr-season-block-title")
+                ?.text()?.trim()
+                ?: block.ownText().trim().takeIf { it.isNotBlank() }
             var seasonNumber = DIGIT_REGEX
                 .find(seasonTitle ?: "")
                 ?.groupValues
@@ -355,7 +425,7 @@ class KlikxxiProvider : MainAPI() {
                 ?.toIntOrNull()
             
             if (seasonNumber == null) {
-                seasonNumber = block.attr("data-season")?.toIntOrNull()
+                seasonNumber = block.attr("data-season").toIntOrNull()
                     ?: block.parent()?.attr("data-season")?.toIntOrNull()
                     ?: 1
             }
@@ -405,67 +475,74 @@ class KlikxxiProvider : MainAPI() {
         val safeData = normalizeUrl(data)
         val document = fetchDocument(safeData)
             ?: throw ErrorLoadingException("Gagal memuat video")
-        
+        val activeReferer = normalizeUrl(safeData)
+
         val postId = document
             .selectFirst(SEL_PLAYER_ID)?.attr("data-id")
-            ?: document.selectFirst("[data-post-id]")?.text()?.trim()
+            ?: document.selectFirst("[data-post-id]")?.attr("data-post-id")
             ?: document.selectFirst("#post_id, input[name=post_id]")?.attr("value")
-        
-        if (postId.isNullOrBlank()) return false
 
-        var foundAny = false
+        val foundAny = AtomicBoolean(false)
         val tabs = document.select(SEL_TAB_CONTENT)
 
-        // AJAX paralel ke semua server (sebelumnya sequential = lambat)
-        tabs.amap { tab ->
-            val tabId = tab.attr("id").ifBlank { tab.attr("data-tab") }.ifBlank { tab.attr("name") }
-            if (tabId.isBlank()) return@amap
+        if (!postId.isNullOrBlank() && tabs.isNotEmpty()) {
+            // AJAX paralel ke semua server (sebelumnya sequential = lambat)
+            tabs.amap { tab ->
+                val tabId = tab.attr("id").ifBlank { tab.attr("data-tab") }.ifBlank { tab.attr("name") }
+                if (tabId.isBlank()) return@amap
 
-            val response = runCatching {
-                app.post(
-                    "$mainUrl/wp-admin/admin-ajax.php",
-                    data = mapOf(
-                        "action" to "muvipro_player_content",
-                        "tab" to tabId,
-                        "post_id" to postId
-                    ),
-                    headers = mapOf(
-                        "X-Requested-With" to "XMLHttpRequest",
-                        "Referer" to safeData
-                    ),
-                    timeout = 12_000L
-                ).document
-            }.getOrNull() ?: return@amap
+                val response = runCatching {
+                    app.post(
+                        "$mainUrl/wp-admin/admin-ajax.php",
+                        data = mapOf(
+                            "action" to "muvipro_player_content",
+                            "tab" to tabId,
+                            "post_id" to postId
+                        ),
+                        headers = mapOf(
+                            "X-Requested-With" to "XMLHttpRequest",
+                            "Referer" to activeReferer
+                        ),
+                        timeout = 12_000L
+                    ).document
+                }.getOrNull() ?: return@amap
 
-            val iframe = response.selectFirst("iframe")?.getIframeAttr()
-                ?: response.selectFirst("source[src]")?.attr("src")
-                ?: response.text().substringAfter("window.location.href = \"").substringBefore("\"")
-            if (iframe.isNullOrBlank()) return@amap
+                // substringAfter mengembalikan teks asli jika marker tidak ada;
+                // batasi hasil hanya jika benar-benar berupa URL.
+                val jsRedirect = response.text()
+                    .substringAfter("window.location.href = \"", "")
+                    .substringBefore("\"")
+                    .takeIf { it.startsWith("http", ignoreCase = true) }
 
-            val link = httpsify(iframe)
-            runCatching {
-                loadExtractor(link, safeData, subtitleCallback) {
-                    foundAny = true
-                    callback(it)
-                }
-            }
-        }
+                val iframe = response.selectFirst("iframe")?.getIframeAttr()
+                    ?: response.selectFirst("source[src]")?.attr("src")
+                    ?: jsRedirect
+                if (iframe.isNullOrBlank()) return@amap
 
-        // Fallback: cari iframe langsung di halaman (bila tab-content tidak ada)
-        if (!foundAny) {
-            document.select("div.gmr-embed-responsive iframe, .player-embed iframe, iframe[src]").amap { iframe ->
-                val src = iframe.getIframeAttr() ?: return@amap
-                if (src.contains("youtube")) return@amap
                 runCatching {
-                    loadExtractor(httpsify(src), safeData, subtitleCallback) {
-                        foundAny = true
+                    loadExtractor(httpsify(iframe), activeReferer, subtitleCallback) {
+                        foundAny.set(true)
                         callback(it)
                     }
                 }
             }
         }
 
-        return foundAny
+        // Fallback: cari iframe langsung di halaman (bila tab-content / postId tidak ada)
+        if (!foundAny.get()) {
+            document.select("div.gmr-embed-responsive iframe, .player-embed iframe, iframe[src]").amap { iframe ->
+                val src = iframe.getIframeAttr() ?: return@amap
+                if (src.contains("youtube")) return@amap
+                runCatching {
+                    loadExtractor(httpsify(src), activeReferer, subtitleCallback) {
+                        foundAny.set(true)
+                        callback(it)
+                    }
+                }
+            }
+        }
+
+        return foundAny.get()
     }
 
     private fun cleanTitle(raw: String?): String {
