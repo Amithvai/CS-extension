@@ -31,5 +31,7 @@ class DutaMoviePlugin : Plugin() {
         registerExtractorAPI(LivePlayerP2P())
         registerExtractorAPI(Gofile())
         registerExtractorAPI(Abyssplayer())
+        registerExtractorAPI(Morencius())
+        registerExtractorAPI(Minochinos())
     }
 }

@@ -1,4 +1,4 @@
-version = 19
+version = 20
 
 cloudstream {
     description = "DutaMovie - Streaming Movie and TV Series"

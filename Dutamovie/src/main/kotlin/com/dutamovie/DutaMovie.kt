@@ -15,15 +15,18 @@ class DutaMovie : MainAPI() {
         private val EPISODE_SEARCH_REGEX = Regex("Episode\\s?([0-9]+)")
         private val SEASON_EP_CLEAN_REGEX = Regex("\\s*(Season|Episode)\\s*.*", RegexOption.IGNORE_CASE)
         private val NON_DIGIT_REGEX = Regex("\\D")
-        private val PERMALINK_REGEX = Regex("(?i)Permalink to\\s*")
+        private val PERMALINK_REGEX = Regex("(?i)Permalink (?:to|ke)\\s*")
+        private val PROMO_REGEX = Regex("(?i)kunjungi halaman baru|ketik\\.live|download di sini")
         private val EPISODE_NUM_REGEX = Regex("Episode\\s*(\\d+)")
         private val IMAGE_SIZE_REGEX = Regex("(-\\d*x\\d*)")
 
-        /** Domain aktif Dutamovie21. dutamovie21.com kini hanya halaman AMP (SEO),
-         * situs aslinya pindah ke aubergedelavenir.com; algarvebuzz.com/seoulschool.org
-         * sudah tidak lagi menyajikan situs ini. */
+        /** Host kanonik situs saat ini. aubergedelavenir.com dan seoulschool.org
+         * dialihkan (301) ke arringtonaccuracy.com; dutamovie21.com & algarvebuzz.com
+         * kini hanya halaman SEO. */
         private val domains = listOf(
+            "https://arringtonaccuracy.com",
             "https://aubergedelavenir.com",
+            "https://seoulschool.org",
         )
 
         /** Domain lama/baru untuk normalisasi URL tersimpan */
@@ -32,24 +35,8 @@ class DutaMovie : MainAPI() {
             "algarvebuzz.com",
             "dutamovie21.com",
             "aubergedelavenir.com",
+            "arringtonaccuracy.com",
         )
-
-        private val deadDomains = java.util.concurrent.ConcurrentHashMap<String, Long>()
-        private const val DEAD_TTL_MS = 10 * 60 * 1000L
-
-        private fun isDead(host: String?): Boolean {
-            if (host == null) return false
-            val markedAt = deadDomains[host] ?: return false
-            if (System.currentTimeMillis() - markedAt > DEAD_TTL_MS) {
-                deadDomains.remove(host)
-                return false
-            }
-            return true
-        }
-
-        private fun markDead(host: String?) {
-            if (host != null) deadDomains[host] = System.currentTimeMillis()
-        }
 
         private fun hostOf(url: String): String? = runCatching { URI(url).host }.getOrNull()
     }
@@ -77,25 +64,42 @@ class DutaMovie : MainAPI() {
         "animasi/page/%d/" to "Animations",
     )
 
-    /** Fetch dokumen dengan fallback multi-domain + negative cache */
+    /** Fetch dokumen dengan fallback multi-domain.
+     * Kegagalan sementara tidak boleh meracuni cache: semua kandidat tetap dicoba
+     * pada pemanggilan berikutnya, dan error terakhir dilewatkan ke pemanggil. */
     private suspend fun fetchDocument(url: String): Document {
-        val host = hostOf(url)
-        if (!isDead(host)) {
-            runCatching { app.get(url, timeout = 15_000L).document }.getOrNull()?.let { return it }
-            markDead(host)
-        }
-        for (domain in domains) {
-            val mirrorHost = hostOf(domain) ?: continue
-            if (mirrorHost == host || isDead(mirrorHost)) continue
-            val mirrorUrl = url.replace(host ?: "", mirrorHost)
-            val doc = runCatching { app.get(mirrorUrl, timeout = 15_000L).document }.getOrNull()
-            if (doc != null) {
-                mainUrl = domain
-                return doc
+        var lastError: Throwable? = null
+        val candidates = LinkedHashSet<String>()
+        candidates.add(url)
+
+        val primaryHost = hostOf(url)
+        domains.forEach { domain ->
+            val mirrorHost = hostOf(domain) ?: return@forEach
+            if (mirrorHost == primaryHost) return@forEach
+            val mirrorUrl = if (primaryHost.isNullOrEmpty()) {
+                domain
+            } else {
+                url.replace(primaryHost, mirrorHost)
             }
-            markDead(mirrorHost)
+            candidates.add(mirrorUrl)
         }
-        throw ErrorLoadingException("Semua domain Dutamovie tidak dapat diakses")
+
+        for (candidate in candidates) {
+            val doc = runCatching {
+                app.get(candidate, timeout = 15_000L).document
+            }.getOrElse {
+                lastError = it
+                null
+            } ?: continue
+
+            hostOf(candidate)?.let { mainUrl = "https://$it" }
+            return doc
+        }
+
+        throw ErrorLoadingException(
+            "Semua domain Dutamovie tidak dapat diakses" +
+                lastError?.message?.let { ": $it" }.orEmpty()
+        )
     }
 
     /** Normalisasi URL lama (seoulschool.org dll) ke domain aktif */
@@ -160,13 +164,23 @@ class DutaMovie : MainAPI() {
         val year = document.select(
             "div.gmr-moviedata strong:containsOwn(Tahun:) > a, div.gmr-moviedata strong:containsOwn(Year:) > a"
         ).text().trim().toIntOrNull()
-        val tvType = if (safeUrl.contains("/tv/")) TvType.TvSeries else TvType.Movie
-        val description = document.selectFirst("div[itemprop=description] > p")?.text()?.trim()
+        val tvType = if (safeUrl.contains("/tv/") || safeUrl.contains("/eps/")) {
+            TvType.TvSeries
+        } else {
+            TvType.Movie
+        }
+        // Situs menyisipkan promo <p> di dalam aside; ambil paragraf sinopsis yang
+        // benar-benar berisi teks, bukan banner "Kunjungi halaman baru ...".
+        val description = document.select("div[itemprop=description] p")
+            .map { it.text().trim() }
+            .firstOrNull { it.length > 30 && !PROMO_REGEX.containsMatchIn(it) }
         val trailer = document.selectFirst("ul.gmr-player-nav li a.gmr-trailer-popup")?.attr("href")
         val rating = document.selectFirst("div.gmr-meta-rating span[itemprop=ratingValue]")
             ?.text()?.trim()
         val actors = document.select("span[itemprop=actors] a").map { it.text() }
-        val duration = document.selectFirst("div.gmr-moviedata span[property=duration]")
+        // Durasi ada di div.gmr-duration-item[property=duration], bukan di span.gmr-moviedata.
+        // Batasi di dalam description agar tidak mengambil durasi film rekomendasi.
+        val duration = document.selectFirst("div[itemprop=description] [property=duration]")
             ?.text()?.replace(NON_DIGIT_REGEX, "")?.toIntOrNull()
         val recommendations = document.select("article.item.col-md-20").mapNotNull { it.toSearchItem() }
         return if (tvType == TvType.TvSeries) {
@@ -228,19 +242,38 @@ class DutaMovie : MainAPI() {
         val baseUrl = getBaseUrl(safeData)
         val referer = "$baseUrl/"
 
-        val document = fetchDocument(safeData)
+        val document = try {
+            fetchDocument(safeData)
+        } catch (_: Exception) {
+            return false
+        }
 
-        document.select("div.gmr-embed-responsive iframe").forEach { iframe ->
-            iframe.getIframeAttr()?.let { src ->
-                loadExtractor(httpsify(src), referer, subtitleCallback, callback)
+        var linksFound = 0
+        val linkCallback: (ExtractorLink) -> Unit = { link ->
+            linksFound++
+            callback(link)
+        }
+
+        suspend fun loadIframe(src: String) {
+            // Halaman series menyimpan trailer YouTube di .gmr-embed-responsive;
+            // itu bukan sumber streaming.
+            if (!src.contains("youtube", ignoreCase = true) &&
+                !src.contains("youtu.be", ignoreCase = true)
+            ) {
+                loadExtractor(httpsify(src), referer, subtitleCallback, linkCallback)
             }
+        }
+
+        for (iframe in document.select("div.gmr-embed-responsive iframe")) {
+            val src = iframe.getIframeAttr() ?: continue
+            loadIframe(src)
         }
 
         val id = document.selectFirst("div#muvipro_player_content_id")?.attr("data-id")
         if (!id.isNullOrEmpty()) {
             document.select("div.tab-content-ajax").forEach { ele ->
-                try {
-                    val server = app.post(
+                val server = runCatching {
+                    app.post(
                         "$baseUrl/wp-admin/admin-ajax.php",
                         data = mapOf(
                             "action" to "muvipro_player_content",
@@ -248,10 +281,9 @@ class DutaMovie : MainAPI() {
                             "post_id" to id
                         ),
                         timeout = 15_000L
-                    ).document.select("iframe").attr("src").let { httpsify(it) }
-                    loadExtractor(server, referer, subtitleCallback, callback)
-                } catch (_: Exception) {
-                }
+                    ).document.selectFirst("iframe")?.getIframeAttr()?.let(::httpsify)
+                }.getOrNull()
+                if (!server.isNullOrEmpty()) loadIframe(server)
             }
         } else {
             val tabs = document.select("ul.muvipro-player-tabs li a")
@@ -259,19 +291,18 @@ class DutaMovie : MainAPI() {
                 .filter { it != safeData }
 
             for (tabUrl in tabs) {
-                try {
-                    val tabDoc = app.get(tabUrl, timeout = 15_000L).document
-                    tabDoc.select("div.gmr-embed-responsive iframe").forEach { iframe ->
-                        iframe.getIframeAttr()?.let { src ->
-                            loadExtractor(httpsify(src), referer, subtitleCallback, callback)
-                        }
-                    }
-                } catch (_: Exception) {
+                val tabDoc = runCatching {
+                    app.get(tabUrl, timeout = 15_000L).document
+                }.getOrNull() ?: continue
+                for (iframe in tabDoc.select("div.gmr-embed-responsive iframe")) {
+                    val src = iframe.getIframeAttr() ?: continue
+                    loadIframe(src)
                 }
             }
         }
 
-        return true
+        // Jangan mengklaim berhasil jika tidak satupun extractor menghasilkan link.
+        return linksFound > 0
     }
 
     private fun Element.getImageAttr(): String = when {
@@ -290,6 +321,7 @@ class DutaMovie : MainAPI() {
         return replace(findResult, "")
     }
 
-    private fun getBaseUrl(url: String): String =
+    private fun getBaseUrl(url: String): String = runCatching {
         URI(url).let { "${it.scheme}://${it.host}" }
+    }.getOrDefault(mainUrl)
 }

@@ -316,6 +316,55 @@ class Veev : Lulustream() {
     override var mainUrl = "https://veev.to"
 }
 
+/**
+ * Player "ev-player" (JW Player) yang dipakai morencius.com / minochinos.com.
+ * Script player dibungkus Dean Edwards packer; setelah di-unpack, URL .m3u8
+ * tersedia sebagai string biasa di dalam objek sumber.
+ */
+open class Morencius : ExtractorApi() {
+    override val name = "Morencius"
+    override val mainUrl = "https://morencius.com"
+    override val requiresReferer = true
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val response = runCatching {
+            app.get(url, referer = referer ?: "$mainUrl/", timeout = 15_000L)
+        }.getOrNull() ?: return
+
+        val script = ExtractorUtils.extractSources(response.text)
+            ?: response.document.selectFirst("script:containsData(eval)")?.data()
+            ?: return
+
+        val embedReferer = "$mainUrl/"
+        val headers = mapOf(
+            "User-Agent" to USER_AGENT,
+            "Origin" to mainUrl,
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "cross-site"
+        )
+
+        ExtractorUtils.m3u8Regex.findAll(script).forEach { match ->
+            generateM3u8(
+                name,
+                fixUrl(match.value),
+                referer = embedReferer,
+                headers = headers
+            ).forEach(callback)
+        }
+    }
+}
+
+class Minochinos : Morencius() {
+    override var name = "Minochinos"
+    override var mainUrl = "https://minochinos.com"
+}
+
 class Video4Me : ExtractorApi() {
     companion object {
         private val SOURCE_M3U8_REGEX = Regex("""<source[^>]+src\s*=\s*["']([^"']+\.m3u8[^"']*)["']""", RegexOption.IGNORE_CASE)
