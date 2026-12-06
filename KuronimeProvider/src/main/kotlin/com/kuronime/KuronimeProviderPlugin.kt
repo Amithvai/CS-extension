@@ -9,13 +9,15 @@ import android.content.Context
 class KuronimeProviderPlugin : Plugin() {
     override fun load(context: Context) {
         registerMainAPI(KuronimeProvider())
-        // Host mirror aktif dari API animeku (cek 2026-10): embed = pixeldrain,
-        // mp4upload, krakenfiles, filelions (vidhidevip.com), doodstream;
-        // download = gofile + yang sama dengan embed.
+        // Host aktif Kuronime (cek 2026-12): primary HLS = kuroplayer.xyz,
+        // blogger = googlevideo.com, embed = doodstream (dooood.com),
+        // filelions (vidhideplus.com), mp4upload, pixeldrain;
+        // download = gofile + host yang sama dengan embed.
         registerExtractorAPI(PixelDrain())
         registerExtractorAPI(Gofile())
         registerExtractorAPI(Krakenfiles())
         registerExtractorAPI(Mp4Upload())
+        registerExtractorAPI(VidHidePlus())
         registerExtractorAPI(VidHidePro5())
         // Cadangan domain filelions kalau situs berpindah host
         registerExtractorAPI(VidHidePro1())

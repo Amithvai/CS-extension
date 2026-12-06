@@ -1,6 +1,7 @@
 package com.kuronime
 
 import com.lagradost.cloudstream3.extractors.DoodLaExtractor
+import com.lagradost.cloudstream3.extractors.VidHidePro
 
 /**
  * Mirror doodstream dari API animeku memakai domain yang berputar:
@@ -21,4 +22,10 @@ class D000d : DoodLaExtractor() {
 class Ds2Play : DoodLaExtractor() {
     override var name = "Doodstream"
     override var mainUrl = "https://ds2play.com"
+}
+
+/** Domain baru FileLions / VidHide yang dipakai Kuronime. */
+class VidHidePlus : VidHidePro() {
+    override var name = "FileLions"
+    override var mainUrl = "https://vidhideplus.com"
 }
