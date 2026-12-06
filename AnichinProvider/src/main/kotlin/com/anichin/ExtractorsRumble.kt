@@ -1,5 +1,6 @@
 package com.anichin
 
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -38,7 +39,7 @@ class Rumble : ExtractorApi() {
 
         val m3u8 = HLS_URL_REGEX.find(script)?.groupValues?.get(1)
             ?.replace("\\/", "/")
-            ?: return
+            ?: throw ErrorLoadingException("Rumble: URL HLS tidak ditemukan di $url")
 
         callback.invoke(
             newExtractorLink(

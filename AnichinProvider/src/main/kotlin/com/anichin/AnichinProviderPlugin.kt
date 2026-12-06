@@ -34,10 +34,28 @@ class AnichinProviderPlugin : Plugin() {
         // Family StreamRuby & VidGuard: belum muncul di mirror saat ini,
         // tapi diset lama di provider ini — aktifkan saja bila muncul kembali.
         registerExtractorAPI(StreamRuby())
-        registerExtractorAPI(svanila())
-        registerExtractorAPI(svilla())
+        registerExtractorAPI(SvillaStreamRuby())
+        registerExtractorAPI(StreamrubyCom())
         registerExtractorAPI(Vidguardto1())
         registerExtractorAPI(Vidguardto2())
         registerExtractorAPI(Vidguardto3())
+
+        // PERUBAHAN 2026-12 (audit live anichin.moe): mirror episode kini
+        // juga memuat host-host berikut yang sebelumnya tidak terdaftar —
+        // tanpa registrasi ini loadExtractor tidak punya handler untuknya:
+        //  - odysee.com            -> Odysee (LBRY proxy, port dari Animexin)
+        //  - play.d.tube           -> DTube (api.d.tube, port dari Animexin)
+        //  - wishfast.top          -> StreamWish (subclass core StreamWishExtractor)
+        //  - morencius.com         -> VidHidePro (keluarga VidHide)
+        //  - filelions.online      -> VidHidePro (keluarga Filelions/VidHide)
+        //  - my3cloud.com          -> DoodAnichin multi-host (pass_md5 per-origin)
+        //  - nuvorel.top           -> StreamRuby multi-host (POST /dl per-origin)
+        registerExtractorAPI(Odysee())
+        registerExtractorAPI(DTube())
+        registerExtractorAPI(WishfastTop())
+        registerExtractorAPI(VidHideMorencius())
+        registerExtractorAPI(FilelionsOnline())
+        registerExtractorAPI(DoodMy3Cloud())
+        registerExtractorAPI(NuvorelStreamRuby())
     }
 }

@@ -1,5 +1,6 @@
 package com.anichin
 
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
@@ -41,9 +42,10 @@ open class Vidguardto : ExtractorApi() {
         val res = app.get(getEmbedUrl(url), timeout = 15_000L)
 
         val evalScript = res.document.select("script:containsData(eval)").firstOrNull()?.data()
-            ?: return
+            ?: throw ErrorLoadingException("Vidguard: script eval tidak ditemukan di $url")
 
-        val svgObject = extractSvgObject(evalScript) ?: return
+        val svgObject = extractSvgObject(evalScript)
+            ?: throw ErrorLoadingException("Vidguard: objek stream/hash tidak ditemukan di $url")
         val watchlink = sigDecode(svgObject.stream)
 
         callback.invoke(

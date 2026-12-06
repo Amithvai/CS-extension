@@ -3,6 +3,7 @@ package com.anichin
 import android.util.Base64
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
@@ -11,7 +12,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.net.URI
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -51,29 +54,48 @@ open class DoodAnichin : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        // Host Dood bisa berganti-ganti (playmogo.com, my3cloud.com, …):
+        // pass_md5 wajib diambil dari origin URL embed itu sendiri, bukan
+        // dari mainUrl yang dikunci ke satu host.
+        val origin = runCatching {
+            val uri = URI(url)
+            val scheme = uri.scheme ?: "https"
+            val port = if (uri.port != -1) ":${uri.port}" else ""
+            "$scheme://${uri.host}$port"
+        }.getOrDefault(mainUrl)
+
         val embedPage = app.get(url, headers = mapOf("User-Agent" to EXTRACTOR_UA), timeout = 15_000L).text
-        val passPath = PASS_MD5_REGEX.find(embedPage)?.groupValues?.get(1) ?: return
+        val passPath = PASS_MD5_REGEX.find(embedPage)?.groupValues?.get(1)
+            ?: throw ErrorLoadingException("DoodStream: pass_md5 tidak ditemukan di $url")
         val fileHash = passPath.substringAfterLast('/')
         val lotPath = passPath.substringBeforeLast('/')
 
         val direct = app.get(
-            "$mainUrl/pass_md5/$lotPath/$fileHash",
+            "$origin/pass_md5/$lotPath/$fileHash",
             headers = mapOf("User-Agent" to EXTRACTOR_UA),
             referer = url,
             timeout = 15_000L
         ).text.trim()
 
-        if (!direct.startsWith("http")) return
+        if (!direct.startsWith("http")) {
+            throw ErrorLoadingException("DoodStream: pass_md5 balas tidak valid di $origin")
+        }
         val random = (1..10).map { CHARS.random() }.joinToString("")
         val finalUrl = "$direct$random?token=$fileHash&expiry=${System.currentTimeMillis()}"
 
         callback.invoke(
             newExtractorLink(name, name, finalUrl, ExtractorLinkType.VIDEO) {
-                this.referer = "$mainUrl/"
+                this.referer = "$origin/"
                 this.headers = mapOf("User-Agent" to EXTRACTOR_UA)
             }
         )
     }
+}
+
+/** Mirror DoodStream lain yang teramati di halaman episode Anichin (label "Doods"). */
+class DoodMy3Cloud : DoodAnichin() {
+    override var name = "DoodStream"
+    override var mainUrl = "https://my3cloud.com"
 }
 
 /**
@@ -96,9 +118,18 @@ class NunaDrama : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         val page = app.get(url, headers = mapOf("User-Agent" to EXTRACTOR_UA), referer = referer ?: "https://anichin.moe/", timeout = 15_000L).document
-        val iframeSrc = page.selectFirst("iframe[src]")?.attr("src") ?: return
+        val iframeSrc = page.selectFirst("iframe[src]")?.attr("src")
+            ?: throw ErrorLoadingException("Nunadrama: iframe tidak ditemukan di $url")
         val finalSrc = if (iframeSrc.startsWith("http")) iframeSrc else "$mainUrl/${iframeSrc.removePrefix("/")}"
-        loadExtractor(finalSrc, mainUrl, subtitleCallback, callback)
+        // Gagal diam-diam di sini membuat loadLinks mengira server ini berhasil.
+        val emitted = AtomicInteger(0)
+        loadExtractor(finalSrc, mainUrl, subtitleCallback) {
+            emitted.incrementAndGet()
+            callback(it)
+        }
+        if (emitted.get() == 0) {
+            throw ErrorLoadingException("Nunadrama: iframe $finalSrc tidak menghasilkan link")
+        }
     }
 }
 
@@ -160,14 +191,17 @@ open class AbyssAnichin : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         val page = app.get(url, headers = mapOf("User-Agent" to EXTRACTOR_UA), referer = referer ?: mainUrl, timeout = 15_000L).text
-        val b64 = DATAS_REGEX.find(page)?.groupValues?.get(1) ?: return
+        val b64 = DATAS_REGEX.find(page)?.groupValues?.get(1)
+            ?: throw ErrorLoadingException("Abyss: konstanta datas tidak ditemukan di $url")
 
-        val rawBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
-        val record = tryParseJson<AnichinAbyssData>(String(rawBytes, Charsets.ISO_8859_1)) ?: return
-        val slug = record.slug ?: return
-        val userId = record.userId ?: return
-        val md5Id = record.md5Id ?: return
-        val mediaB64 = record.media ?: return
+        val rawBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+            ?: throw ErrorLoadingException("Abyss: datas bukan base64 valid")
+        val record = tryParseJson<AnichinAbyssData>(String(rawBytes, Charsets.ISO_8859_1))
+            ?: throw ErrorLoadingException("Abyss: gagal parse data dari datas")
+        val slug = record.slug ?: throw ErrorLoadingException("Abyss: slug kosong")
+        val userId = record.userId ?: throw ErrorLoadingException("Abyss: user_id kosong")
+        val md5Id = record.md5Id ?: throw ErrorLoadingException("Abyss: md5_id kosong")
+        val mediaB64 = record.media ?: throw ErrorLoadingException("Abyss: media kosong")
 
         val keyStr = "$userId:$slug:$md5Id"
         val md5Hex = MessageDigest.getInstance("MD5").digest(keyStr.toByteArray(Charsets.UTF_8))
@@ -182,8 +216,9 @@ open class AbyssAnichin : ExtractorApi() {
             IvParameterSpec(md5Hex.substring(0, 16).toByteArray(Charsets.UTF_8))
         )
         val plain = cipher.doFinal(mediaBytes)
-        val root = tryParseJson<AnichinAbyssMediaRoot>(String(plain, Charsets.UTF_8)) ?: return
-        val mp4 = root.mp4 ?: return
+        val root = tryParseJson<AnichinAbyssMediaRoot>(String(plain, Charsets.UTF_8))
+            ?: throw ErrorLoadingException("Abyss: dekripsi media gagal / JSON tidak valid")
+        val mp4 = root.mp4 ?: throw ErrorLoadingException("Abyss: field mp4 kosong") 
 
         val labelByRes = mp4.sources?.mapNotNull { s ->
             val rid = s.resId ?: return@mapNotNull null

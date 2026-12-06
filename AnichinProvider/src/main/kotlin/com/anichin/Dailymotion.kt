@@ -1,6 +1,7 @@
 package com.anichin
 
 import com.lagradost.cloudstream3.AudioFile
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newAudioFile
@@ -67,36 +68,47 @@ open class Dailymotion : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val embedUrl = getEmbedUrl(url) ?: return
-        val id = getVideoId(embedUrl) ?: return
+        val embedUrl = getEmbedUrl(url)
+            ?: throw ErrorLoadingException("Dailymotion: URL embed tidak dikenali: $url")
+        val id = getVideoId(embedUrl)
+            ?: throw ErrorLoadingException("Dailymotion: id video tidak ditemukan di $embedUrl")
 
         // 1) Metadata JSON -> master m3u8 (+ subtitle SRT cadangan)
         val metadataText = runCatching {
             app.get("$baseUrl/player/metadata/video/$id", referer = embedUrl, timeout = 15_000L).text
         }.getOrNull()
+            ?: throw ErrorLoadingException("Dailymotion: metadata video $id tidak dapat diambil")
 
-        val masterUrl = metadataText?.let { text ->
-            QUALITY_URL_REGEX.findAll(text)
-                .map { it.groupValues[1].replace("\\/", "/") }
-                .firstOrNull { it.contains(".m3u8") }
-        }
+        val masterUrl = QUALITY_URL_REGEX.findAll(metadataText)
+            .map { it.groupValues[1].replace("\\/", "/") }
+            .firstOrNull { it.contains(".m3u8") }
 
         // Subtitle dari metadata (SRT — paling kompatibel).
         // Label dilacak agar tidak dobel dengan subtitle WebVTT dari master.
         val emittedSubs = mutableSetOf<String>()
-        if (metadataText != null) {
-            emitMetadataSubtitles(metadataText, subtitleCallback, emittedSubs)
-        }
+        emitMetadataSubtitles(metadataText, subtitleCallback, emittedSubs)
 
         if (masterUrl.isNullOrBlank()) {
-            // Tidak ada master? Tidak bisa lanjut.
-            return
+            throw ErrorLoadingException("Dailymotion: URL master m3u8 tidak ditemukan untuk video $id")
         }
 
         // 2) Fetch master playlist -> variant + audio + subtitle
         val master = runCatching {
             app.get(masterUrl, referer = embedUrl, timeout = 15_000L).text
-        }.getOrNull() ?: return
+        }.getOrNull()
+
+        if (master == null) {
+            // Master playlist tidak terunduh dari sini (mis. CDN balas 403
+            // untuk client ini), tetapi URL-nya sendiri bisa jadi masih bisa
+            // diputar player dengan header-nya — emit master apa adanya
+            // (seperti extractor core) alih-alih gagal total tanpa link.
+            callback(
+                newExtractorLink(this.name, this.name, masterUrl, ExtractorLinkType.M3U8) {
+                    this.referer = embedUrl
+                }
+            )
+            return
+        }
 
         // Audio per GROUP-ID. Dailymotion bisa punya >1 audio group
         // (mis. 0_aac_q1 untuk 288p, 0_aac_q2 untuk 480p). Pasangkan

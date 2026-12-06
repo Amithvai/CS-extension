@@ -10,7 +10,10 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 class AnichinProvider : MainAPI() {
     companion object {
@@ -32,10 +35,23 @@ class AnichinProvider : MainAPI() {
          *    (lihat SITE_HEADERS; dipakai di fetchDocument & loadAnichinPlayer).
          *  - anichin.moe kembali jadi domain utama; anichin.id tetap disimpan
          *    sebagai mirror fallback (tema animestream yang sama).
+         *
+         * PERUBAHAN 2026-12 (audit live):
+         *  - anichin.id BUKAN lagi mirror katalog: root-nya kini hanya landing
+         *    JS pengarah ke anichin.my, dan path katalog (/anime/?status=…)
+         *    balas 404. anichin.my sendiri strukturnya berbeda (/series/…,
+         *    bukan /anime/…) sehingga tidak bisa jadi fallback drop-in.
+         *  - Domain resmi lain yang diumumkan situs (my.id/vip/top/dev/xyz/
+         *    club/site) juga di-probe ulang: tidak ada yang menyajikan
+         *    katalog tema /anime/ yang sama (404/400/525/200 tanpa kartu).
+         *  - Karena itu fallback dibuat jujur: hanya anichin.moe yang
+         *    terverifikasi. Bila .moe mati, fetchDocument melempar
+         *    ErrorLoadingException yang jelas alih-alih diam-diam berpindah
+         *    ke host yang pasti gagal. Tambahkan domain di sini hanya bila
+         *    sudah terverifikasi menyajikan struktur /anime/ yang sama.
          */
         private val domains = listOf(
             "https://anichin.moe",
-            "https://anichin.id",
         )
 
         /**
@@ -67,6 +83,11 @@ class AnichinProvider : MainAPI() {
 
         /** Negative-cache domain yang gagal (DNS/403/timeout): skip selama 10 menit */
         private val deadDomains = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+        /** Cache hasil probe poster (wsrv/Photon) per URL asli — hindari GET berulang untuk URL yang sama */
+        private val posterProbeCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        private val MOVIE_WORD_REGEX = Regex("\\bMovie\\b", RegexOption.IGNORE_CASE)
         private const val DEAD_TTL_MS = 10 * 60 * 1000L
 
         private fun isDead(host: String?): Boolean {
@@ -85,10 +106,17 @@ class AnichinProvider : MainAPI() {
 
         private fun hostOf(url: String): String? = runCatching { URI(url).host }.getOrNull()
 
-        /** Semua domain lama/baru Anichin yang pernah dipakai provider ini */
+        /**
+         * Semua domain lama/baru Anichin yang pernah dipakai provider ini.
+         * Dipakai HANYA untuk menormalisasi URL navigasi lama ke host aktif
+         * dan memproksikan gambar — bukan daftar fallback katalog (lihat
+         * [domains]). anichin.my sengaja TIDAK dimasukkan: struktur path-nya
+         * berbeda (/series/…), menormalisasi URL-nya ke .moe akan rusak.
+         */
         private val KNOWN_HOSTS = listOf(
             "anichin.cafe", "anichin.moe", "anichin.care", "anichin.id",
-            "anichin.site", "anichin.club", "anichin.stream"
+            "anichin.site", "anichin.club", "anichin.stream",
+            "anichin.my.id", "anichin.vip", "anichin.top", "anichin.dev", "anichin.xyz"
         )
 
         /** UA dan header wajib untuk host Anichin — tanpa UA browser → HTTP 403 */
@@ -136,26 +164,61 @@ class AnichinProvider : MainAPI() {
      * berubah — replace() mentah bisa merusak path yang kebetulan memuat
      * string host.
      */
+    /** Hasil satu percobaan fetch: dokumen sukses, atau kode HTTP/exception penyebab gagal */
+    private data class FetchAttempt(val document: Document?, val httpCode: Int?, val error: Exception?)
+
+    private suspend fun fetchAttempt(url: String, referer: String?): FetchAttempt {
+        return try {
+            val response = app.get(url, headers = SITE_HEADERS, referer = referer, timeout = 15_000L)
+            if (response.isSuccessful) {
+                FetchAttempt(response.document, response.code, null)
+            } else {
+                // Halaman error HTTP (mis. 403 Cloudflare) TIDAK dianggap dokumen sukses.
+                FetchAttempt(null, response.code, null)
+            }
+        } catch (e: Exception) {
+            FetchAttempt(null, null, e)
+        }
+    }
+
+    /**
+     * Host hanya boleh ditandai dead untuk kegagalan yang menunjukkan host
+     * memang tidak bisa dipakai (exception jaringan/DNS/timeout, 403, 429,
+     * 5xx). 404 untuk satu path tidak boleh meracuni host selama 10 menit —
+     * path/next-path yang valid bisa jadi masih bisa dari host yang sama.
+     */
+    private fun shouldMarkDead(code: Int?, error: Exception?): Boolean {
+        if (error != null) return true
+        if (code == null) return false
+        return code == 403 || code == 429 || code >= 500
+    }
+
     private suspend fun fetchDocument(url: String, referer: String? = null): Document {
         val host = hostOf(url)
+        var lastCode: Int? = null
+        var lastError: Exception? = null
         if (!isDead(host)) {
-            runCatching { app.get(url, headers = SITE_HEADERS, referer = referer, timeout = 15_000L).document }.getOrNull()
-                ?.let { return it }
-            markDead(host)
+            val attempt = fetchAttempt(url, referer)
+            if (attempt.document != null) return attempt.document
+            lastCode = attempt.httpCode
+            lastError = attempt.error
+            if (shouldMarkDead(attempt.httpCode, attempt.error)) markDead(host)
         }
         for (domain in domains) {
             val mirrorHost = hostOf(domain) ?: continue
             if (mirrorHost == host || isDead(mirrorHost)) continue
             val mirrorUrl = replaceHost(url, mirrorHost) ?: continue
-            val doc = runCatching { app.get(mirrorUrl, headers = SITE_HEADERS, referer = referer, timeout = 15_000L).document }
-                .getOrNull()
-            if (doc != null) {
+            val attempt = fetchAttempt(mirrorUrl, referer)
+            if (attempt.document != null) {
                 mainUrl = domain
-                return doc
+                return attempt.document
             }
-            markDead(mirrorHost)
+            lastCode = attempt.httpCode
+            lastError = attempt.error
+            if (shouldMarkDead(attempt.httpCode, attempt.error)) markDead(mirrorHost)
         }
-        throw ErrorLoadingException("Semua domain Anichin tidak dapat diakses")
+        val reason = lastCode?.let { "HTTP $it" } ?: lastError?.message ?: "tidak diketahui"
+        throw ErrorLoadingException("Semua domain Anichin tidak dapat diakses ($reason)")
     }
 
     /** Ganti hanya host pada URL, biarkan path/query utuh */
@@ -263,18 +326,27 @@ class AnichinProvider : MainAPI() {
         val host = hostOf(original) ?: return original
         if (host !in KNOWN_HOSTS) return original
 
+        // Cache per URL asli: load() memanggil resolvePoster untuk poster dan
+        // background yang sering URL-nya sama — jangan probe dua kali.
+        posterProbeCache[original]?.let { return it }
+
         val wsrv = toProxiedPoster(original) ?: return original
         val photon = toPhotonPoster(original)
 
         val wsrvOk = runCatching {
             app.get(wsrv, timeout = 6_000L).isSuccessful
         }.getOrDefault(false)
-        if (wsrvOk) return wsrv
+        if (wsrvOk) {
+            posterProbeCache[original] = wsrv
+            return wsrv
+        }
 
         val photonOk = photon != null && runCatching {
             app.get(photon, timeout = 6_000L).isSuccessful
         }.getOrDefault(false)
-        return if (photonOk) photon else wsrv
+        val result = photon?.takeIf { photonOk } ?: wsrv
+        posterProbeCache[original] = result
+        return result
     }
 
     private fun getStatus(status: String?): ShowStatus? {
@@ -302,7 +374,11 @@ class AnichinProvider : MainAPI() {
 
         val poster = toProxiedPoster(selectFirst("img")?.getImageAttr())
         val episode = selectFirst(".epx")?.text()?.replace(NON_DIGIT_REGEX, "")?.toIntOrNull()
-        val type = getType(selectFirst(".typez")?.text())
+        // .typez di katalog selalu "Donghua" (termasuk kartu film), jadi film
+        // juga dikenali dari kata "Movie" pada judul kartu.
+        val type = getType(selectFirst(".typez")?.text()).let {
+            if (it == TvType.Anime && MOVIE_WORD_REGEX.containsMatchIn(title)) TvType.AnimeMovie else it
+        }
 
         return newAnimeSearchResponse(title, fixUrl(href), type) {
             posterUrl = poster
@@ -314,10 +390,11 @@ class AnichinProvider : MainAPI() {
     }
 
     /**
-     * Ambil daftar katalog. Karena tiap mirror memakai struktur path berbeda
-     * (anichin.id: /anime/?status=... ; anichin.moe: /ongoing/page/N/), kita
-     * coba semua varian path yang cocok untuk section ini sampai salah satu
-     * menghasilkan artikel. Domain aktif (mainUrl) dipakai lebih dulu.
+     * Ambil daftar katalog. Kita coba semua varian path yang cocok untuk
+     * section ini sampai salah satu menghasilkan artikel (varian /anime/…
+     * adalah yang hidup di anichin.moe saat ini; varian /ongoing|completed/…
+     * dan /seri/… dipertahankan sebagai fallback tema lama). Domain aktif
+     * (mainUrl) dipakai lebih dulu.
      */
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val candidates = when (request.data) {
@@ -326,9 +403,17 @@ class AnichinProvider : MainAPI() {
             else -> LATEST_PATHS
         }
 
+        var lastError: Exception? = null
+        var fetchedAnyDocument = false
         for (pathTemplate in candidates) {
             val path = pathTemplate.replace("%d", page.toString())
-            val document = runCatching { fetchDocument("$mainUrl/$path") }.getOrNull() ?: continue
+            val document = try {
+                fetchDocument("$mainUrl/$path")
+            } catch (e: Exception) {
+                lastError = e
+                continue
+            }
+            fetchedAnyDocument = true
             val results = document.select(".listupd article").mapNotNull { it.toSearchResult() }
             if (results.isNotEmpty()) {
                 // Deteksi halaman berikutnya dari blok .hpage (theme animestream).
@@ -343,16 +428,24 @@ class AnichinProvider : MainAPI() {
                 )
             }
         }
+        // Semua path kandidat gagal di-fetch (domain mati/403/timeout): jangan
+        // pura-pura section kosong — lempar error aslinya. Halaman yang
+        // berhasil diunduh tetapi memang kosong (page di luar rentang) tetap
+        // dikembalikan sebagai list kosong.
+        if (!fetchedAnyDocument) {
+            val error = lastError
+            if (error is ErrorLoadingException) throw error
+            throw ErrorLoadingException(error?.message ?: "Katalog Anichin tidak dapat dimuat")
+        }
         return newHomePageResponse(HomePageList(request.name, emptyList()), hasNext = false)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        return try {
-            val document = fetchDocument("$mainUrl/?s=${URLEncoder.encode(query, "UTF-8")}")
-            document.select(".listupd article").mapNotNull { it.toSearchResult() }
-        } catch (e: Exception) {
-            emptyList()
-        }
+        // Sengaja TIDAK menelan exception menjadi emptyList: bedakan "tidak
+        // ada hasil" dari "semua domain mati" (ErrorLoadingException dari
+        // fetchDocument dibiarkan naik ke UI CloudStream).
+        val document = fetchDocument("$mainUrl/?s=${URLEncoder.encode(query, "UTF-8")}")
+        return document.select(".listupd article").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -362,7 +455,8 @@ class AnichinProvider : MainAPI() {
             ?: throw ErrorLoadingException("Title not found")
         val poster = resolvePoster(
             document.selectFirst(".thumb img, .bigcontent .thumb img")?.getImageAttr()
-                ?: document.selectFirst("meta[property=og:image]")?.attr("content")
+                // og:image kini relatif ("/wp-content/…") — fallback ini juga wajib di-absolutize.
+                ?: document.selectFirst("meta[property=og:image]")?.attr("content")?.let { absolutize(it) }
         )
         // Banner/background halaman detail: pakai poster yang sama bila tidak ada
         // gambar khusus (theme animestream tidak menyediakan fanart terpisah).
@@ -376,8 +470,12 @@ class AnichinProvider : MainAPI() {
             ?: document.selectFirst(".desc")?.text()?.trim()
         val tags = document.select(".genxed a").map { it.text() }
         val status = getStatus(document.select(".spe span").firstOrNull { it.text().contains("Status:", true) }?.text())
+        // Label tahun di .spe kini Bahasa Indonesia ("Tanggal rilis: Apr 23, 2021");
+        // "Released:" dipertahankan sebagai fallback tema lama.
         val year = YEAR_REGEX.find(
-            document.select(".spe span").firstOrNull { it.text().contains("Released:", true) }?.text().orEmpty()
+            document.select(".spe span").firstOrNull {
+                it.text().contains("Tanggal rilis:", true) || it.text().contains("Released:", true)
+            }?.text().orEmpty()
         )?.groupValues?.getOrNull(1)?.toIntOrNull()
 
         // Episode list: support theme themesia (.eplister) + fallback lain.
@@ -386,7 +484,12 @@ class AnichinProvider : MainAPI() {
         val episodes = document.select(".eplister ul li a, .episode-list a, [id*=episode] li a").mapNotNull { element ->
             val rawHref = element.attr("href").ifBlank { element.attr("abs:href") }
             if (rawHref.isBlank()) return@mapNotNull null
-            val number = element.selectFirst(".epl-num")?.text()?.replace(NON_DIGIT_REGEX, "")?.toIntOrNull()
+            val numText = element.selectFirst(".epl-num")?.text()?.trim().orEmpty()
+            // Entri pengumuman jadwal (mis. .epl-num "HIATUS") bukan episode — lewati.
+            // Entri "MOVIE" legit dan TIDAK boleh terfilter.
+            if (numText.contains("HIATUS", true)) return@mapNotNull null
+            val number = numText.replace(NON_DIGIT_REGEX, "").toIntOrNull()
+                ?: if (numText.contains("MOVIE", true)) 1 else null
             val name = element.selectFirst(".epl-title")?.text()?.trim()
             newEpisode(fixUrl(rawHref)) {
                 this.episode = number
@@ -395,10 +498,21 @@ class AnichinProvider : MainAPI() {
             }
         }.reversed()
 
-        val recommendations = document.select(".bixbox:has(h3:contains(Recommended Series)) .listupd article")
-            .mapNotNull { it.toSearchResult() }
+        // Heading rekomendasi kini Bahasa Indonesia ("Rekomendasi Series");
+        // versi Inggris dipertahankan untuk tema lama.
+        val recommendations = document.select(
+            ".bixbox:has(h3:contains(Rekomendasi Series)) .listupd article, " +
+                ".bixbox:has(h3:contains(Recommended Series)) .listupd article"
+        ).mapNotNull { it.toSearchResult() }
 
-        return newAnimeLoadResponse(title, safeUrl, TvType.Anime) {
+        // Film di situs bertipe "Donghua" pada .spe, pembedanya entri episode
+        // "MOVIE" / Tipe: Movie — jangan selalu TvType.Anime.
+        val isMovie = document.select(".eplister .epl-num").any { it.text().contains("MOVIE", true) } ||
+            document.select(".spe span").any {
+                it.text().contains("Tipe:", true) && it.text().contains("movie", true)
+            }
+
+        return newAnimeLoadResponse(title, safeUrl, if (isMovie) TvType.AnimeMovie else TvType.Anime) {
             posterUrl = poster
             posterHeaders = POSTER_HEADERS
             backgroundPosterUrl = backgroundPoster
@@ -432,33 +546,74 @@ class AnichinProvider : MainAPI() {
                 Jsoup.parse(decoded).select("iframe[src]").mapTo(links) { it.attr("src") }
             }
 
-            if (links.isEmpty()) {
-                throw ErrorLoadingException("Tidak ada server video di halaman ini")
-            }
-
-            var found = false
-            links.filter { it.isNotBlank() }.amap { link ->
-                val fixedLink = fixUrl(link)
-                when {
-                    // Player lama (mati) tetap didukung bila muncul kembali
-                    fixedLink.contains("anichin.stream") -> {
-                        if (loadAnichinStream(fixedLink, callback)) found = true
-                    }
-                    // Player baru: anichin-player.web.id membungkus Dailymotion
-                    fixedLink.contains("anichin-player.web.id") -> {
-                        if (loadAnichinPlayer(fixedLink, callback, subtitleCallback)) found = true
-                    }
-                    else -> {
-                        val ok = runCatching {
-                            loadExtractor(fixedLink, safeData, subtitleCallback, callback)
-                            true
-                        }.getOrDefault(false)
-                        if (ok) found = true
-                    }
+            // Host yang diketahui tidak bisa diputar extractor mana pun di
+            // CloudStream (mega.nz — preseden Sama di provider lain repo ini)
+            // dilewati secara eksplisit, bukan dicoba lalu gagal diam-diam.
+            val skippedHosts = Collections.synchronizedSet(linkedSetOf<String>())
+            val playableLinks = links.filter { link ->
+                val host = hostOf(fixUrl(link)) ?: link
+                if (host.contains("mega.nz")) {
+                    skippedHosts.add("mega.nz (tidak ada extractor)")
+                    false
+                } else {
+                    true
                 }
             }
 
-            found
+            if (playableLinks.isEmpty()) {
+                throw ErrorLoadingException(
+                    if (skippedHosts.isNotEmpty()) {
+                        "Tidak ada server video yang dapat diputar (dilewati: ${skippedHosts.joinToString(", ")})"
+                    } else {
+                        "Tidak ada server video di halaman ini"
+                    }
+                )
+            }
+
+            // Keberhasilan diukur dari jumlah link yang BENAR-BENAR ter-emit,
+            // bukan dari tidak-adanya exception: loadExtractor/extractor yang
+            // gagal sering hanya return diam-diam tanpa callback sama sekali.
+            val emitted = AtomicInteger(0)
+            val failures = Collections.synchronizedSet(linkedSetOf<String>())
+            playableLinks.filter { it.isNotBlank() }.amap { link ->
+                val fixedLink = fixUrl(link)
+                val hostLabel = hostOf(fixedLink) ?: fixedLink
+                val localEmitted = AtomicInteger(0)
+                val localCallback: (ExtractorLink) -> Unit = { extractorLink ->
+                    localEmitted.incrementAndGet()
+                    emitted.incrementAndGet()
+                    callback(extractorLink)
+                }
+                try {
+                    when {
+                        // Player lama (mati) tetap didukung bila muncul kembali
+                        fixedLink.contains("anichin.stream") -> {
+                            loadAnichinStream(fixedLink, localCallback)
+                        }
+                        // Player lama: anichin-player.web.id membungkus Dailymotion
+                        fixedLink.contains("anichin-player.web.id") -> {
+                            loadAnichinPlayer(fixedLink, localCallback, subtitleCallback)
+                        }
+                        else -> {
+                            // Nilai balik loadExtractor sengaja diabaikan — penghitung
+                            // callback di atas adalah sumber kebenaran keberhasilan.
+                            loadExtractor(fixedLink, safeData, subtitleCallback, localCallback)
+                        }
+                    }
+                    if (localEmitted.get() == 0) {
+                        failures.add("$hostLabel: tidak ada link yang terekstrak")
+                    }
+                } catch (e: Exception) {
+                    failures.add("$hostLabel: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+
+            if (emitted.get() == 0) {
+                throw ErrorLoadingException(
+                    "Tidak ada link streaming yang berhasil diekstrak. Kegagalan: ${failures.joinToString("; ")}"
+                )
+            }
+            true
         } catch (e: ErrorLoadingException) {
             throw e
         } catch (e: Exception) {
@@ -473,9 +628,9 @@ class AnichinProvider : MainAPI() {
             ?.split("&")
             ?.firstOrNull { it.startsWith("id=") }
             ?.substring(3)
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            ?.takeIf { it.isNotBlank() }
             ?: return false
-
-        if (streamId.isBlank()) return false
 
         callback.invoke(
             newExtractorLink("Anichin", "Anichin", "https://anichin.stream/hls/$streamId.m3u8", ExtractorLinkType.M3U8) {
@@ -514,31 +669,39 @@ class AnichinProvider : MainAPI() {
             app.get(url, headers = SITE_HEADERS, referer = "$mainUrl/", timeout = 15_000L).document
         }.getOrNull()
 
+        // Diukur dari callback nyata: loadExtractor yang gagal tidak selalu
+        // melempar exception, jadi "tidak melempar" bukan bukti berhasil —
+        // dan fallback Dailymotion di bawah hanya tercapai bila iframe gagal.
+        val emitted = AtomicInteger(0)
+        val countingCallback: (ExtractorLink) -> Unit = {
+            emitted.incrementAndGet()
+            callback(it)
+        }
+
         val iframeSrc = doc?.selectFirst("iframe[src]")?.attr("src")
         if (!iframeSrc.isNullOrBlank()) {
-            val ok = runCatching {
-                loadExtractor(fixUrl(iframeSrc), "$mainUrl/", subtitleCallback, callback)
-                true
-            }.getOrDefault(false)
-            if (ok) return true
+            runCatching {
+                loadExtractor(fixUrl(iframeSrc), "$mainUrl/", subtitleCallback, countingCallback)
+            }
+            if (emitted.get() > 0) return true
         }
 
         // Fallback: rakit URL Dailymotion langsung dari parameter ?video=
-        if (videoId == null) return false
-        return runCatching {
+        if (videoId == null) return emitted.get() > 0
+        runCatching {
             loadExtractor(
                 "https://geo.dailymotion.com/player.html?video=$videoId",
                 "$mainUrl/",
                 subtitleCallback,
-                callback
+                countingCallback
             )
-            true
-        }.getOrDefault(false)
+        }
+        return emitted.get() > 0
     }
 
     private fun decodeServerHash(hash: String): String? {
         return try {
-            String(Base64.decode(hash, Base64.DEFAULT))
+            String(Base64.decode(hash.trim(), Base64.DEFAULT))
         } catch (_: Throwable) {
             null
         }
