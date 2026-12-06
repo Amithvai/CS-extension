@@ -135,10 +135,10 @@
   },
   {
     "iconUrl": "https://play-lh.googleusercontent.com/EFMkS1T-8txjLFIl9QxjcTRLa7a7Muv08C04b7ongYgodoY_b2T3GpxzGAQEx-eitfQ=w256",
-    "fileHash": "sha256-fac8fb1b0c151f871854ba850306154838892c2984607a43390c25be4c78b661",
+    "fileHash": "sha256-863e008f190a7e5e31b8477639e7990a6a602df285bfec637f5c3a430b2e3f74",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 45302,
+    "fileSize": 68577,
     "status": 1,
     "language": "id",
     "authors": [
@@ -150,7 +150,7 @@
       "Anime",
       "OVA"
     ],
-    "version": 17,
+    "version": 18,
     "internalName": "KuronimeProvider",
     "description": "Kuronime \u2014 Streaming Anime Subtitle Indonesia",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/KuronimeProvider.cs3",
