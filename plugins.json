@@ -67,6 +67,26 @@
     "name": "Dutamovie"
   },
   {
+    "iconUrl": "https://kingbokep.tv/apple-touch-icon.png",
+    "fileHash": "sha256-ffbb7eba946f1365d20ee48b3e97d1313e460ac0444bc1eac208a0efc811a89b",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/Amithvai/CS-extension",
+    "fileSize": 18046,
+    "status": 1,
+    "language": "id",
+    "authors": [
+      "MWK"
+    ],
+    "tvTypes": [
+      "NSFW"
+    ],
+    "version": 1,
+    "internalName": "KingbokepProvider",
+    "description": "KingBokep \u2014 Streaming Video Dewasa Terbaru",
+    "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/KingbokepProvider.cs3",
+    "name": "KingbokepProvider"
+  },
+  {
     "iconUrl": "https://www.google.com/s2/favicons?domain=kisskh.co&sz=%size%",
     "fileHash": "sha256-74cf80e09fcdacc2572ae50b6d2219b7ff150691216957caf3deb698f573f9be",
     "apiVersion": 1,
