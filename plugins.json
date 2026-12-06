@@ -90,10 +90,10 @@
   },
   {
     "iconUrl": "https://www.google.com/s2/favicons?domain=kisskh.co&sz=%size%",
-    "fileHash": "sha256-f7417db06b45adeb5b4dd188bcaa419638e034dcc6f84464b86a2095282d2aaa",
+    "fileHash": "sha256-74cf80e09fcdacc2572ae50b6d2219b7ff150691216957caf3deb698f573f9be",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 38919,
+    "fileSize": 43693,
     "status": 1,
     "language": "en",
     "authors": [
@@ -106,7 +106,7 @@
       "Anime",
       "Movie"
     ],
-    "version": 16,
+    "version": 17,
     "internalName": "KisskhProvider",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/KisskhProvider.cs3",
     "name": "KisskhProvider"
