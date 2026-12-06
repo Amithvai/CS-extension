@@ -10,6 +10,7 @@ import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.AppUtils.tryParseJson
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.INFER_TYPE
 import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.getQualityFromName
@@ -88,7 +89,16 @@ class Kr21 : ExtractorApi() {
     ) {
         try {
             val code = CODE_REGEX.find(url)?.groupValues?.getOrNull(1) ?: return
-            val response = app.get("$mainUrl/api/videos/$code", referer = url, timeout = 15_000L)
+            val response = app.get(
+                "$mainUrl/api/videos/$code",
+                headers = mapOf(
+                    "Referer" to url,
+                    "Origin" to mainUrl,
+                    "Accept" to "application/json",
+                    "User-Agent" to USER_AGENT
+                ),
+                timeout = 15_000L
+            )
             if (response.code !in 200..299) return
 
             val videoResp = tryParseJson<Kr21VideoResponse>(response.text) ?: return
@@ -101,21 +111,36 @@ class Kr21 : ExtractorApi() {
                 runCatching { Base64.decode(part, B64_FLAGS) }.getOrNull()
             }
             val key16Parts = decodedParts.filter { it.size == 16 }
-            val keyBytes = when {
-                key16Parts.size >= 2 -> key16Parts[0] + key16Parts[1]
-                decodedParts.size == 2 -> {
-                    val combined = decodedParts[0] + decodedParts[1]
-                    if (combined.size in listOf(16, 24, 32)) combined else return
-                }
-                else -> return
+            val candidateKeys = when {
+                key16Parts.size >= 2 -> listOf(
+                    key16Parts[0] + key16Parts[1],
+                    key16Parts[1] + key16Parts[0]
+                )
+                decodedParts.size == 2 -> listOf(
+                    decodedParts[0] + decodedParts[1],
+                    decodedParts[1] + decodedParts[0]
+                ).filter { it.size in listOf(16, 24, 32) }
+                else -> emptyList()
             }
+            if (candidateKeys.isEmpty()) return
 
             val ivBytes = Base64.decode(ivB64, B64_FLAGS)
             val cipherBytes = Base64.decode(payloadB64, B64_FLAGS)
 
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, ivBytes))
-            val decryptedJson = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+            var decryptedJson: String? = null
+            for (keyBytes in candidateKeys) {
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, ivBytes))
+                    decryptedJson = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Try next key order
+                }
+            }
+            if (decryptedJson == null) return
 
             val decrypted = tryParseJson<Kr21DecryptedPlayback>(decryptedJson) ?: return
             val streamHeaders = mapOf(
@@ -129,12 +154,28 @@ class Kr21 : ExtractorApi() {
                 val isHls = srcUrl.contains(".m3u8", ignoreCase = true) ||
                     source.mimeType?.contains("mpegurl", ignoreCase = true) == true
                 if (isHls) {
-                    M3u8Helper.generateM3u8(
+                    val generated = M3u8Helper.generateM3u8(
                         name,
                         srcUrl,
                         referer = "$mainUrl/",
                         headers = streamHeaders
-                    ).forEach(callback)
+                    )
+                    if (generated.isNotEmpty()) {
+                        generated.forEach(callback)
+                    } else {
+                        callback.invoke(
+                            newExtractorLink(
+                                name,
+                                "$name ${source.label.orEmpty()}".trim(),
+                                srcUrl,
+                                ExtractorLinkType.M3U8
+                            ) {
+                                this.referer = "$mainUrl/"
+                                this.headers = streamHeaders
+                                this.quality = source.height ?: getQualityFromName(source.label)
+                            }
+                        )
+                    }
                 } else {
                     callback.invoke(
                         newExtractorLink(
@@ -215,15 +256,32 @@ class K21Cdn : ExtractorApi() {
                 }
                 ?: return
 
-            M3u8Helper.generateM3u8(
+            val streamHeaders = mapOf(
+                "Origin" to mainUrl,
+                "Referer" to "$mainUrl/",
+                "User-Agent" to USER_AGENT
+            )
+            val generated = M3u8Helper.generateM3u8(
                 name,
                 hlsUrl,
                 referer = "$mainUrl/",
-                headers = mapOf(
-                    "Referer" to "$mainUrl/",
-                    "User-Agent" to USER_AGENT
+                headers = streamHeaders
+            )
+            if (generated.isNotEmpty()) {
+                generated.forEach(callback)
+            } else {
+                callback.invoke(
+                    newExtractorLink(
+                        name,
+                        name,
+                        hlsUrl,
+                        ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.headers = streamHeaders
+                    }
                 )
-            ).forEach(callback)
+            }
 
             playData.subs.orEmpty().forEach { sub ->
                 val subUrl = sub.url?.takeIf { it.isNotBlank() } ?: return@forEach

@@ -42,6 +42,8 @@ class Kurakura21Provider : MainAPI() {
         private val IMAGE_SIZE_REGEX = Regex("""-\d+x\d+(?=\.\w+$)""")
         private val YEAR_REGEX = Regex("""\b(\d{4})\b""")
         private val EPISODE_NUM_REGEX = Regex("""(?:eps|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
+        private val KR21_EXTRACTOR = Kr21()
+        private val K21CDN_EXTRACTOR = K21Cdn()
     }
 
     override val mainPage = mainPageOf(
@@ -228,7 +230,10 @@ class Kurakura21Provider : MainAPI() {
                             "tab" to tabId,
                             "post_id" to postId
                         ),
-                        headers = mapOf("X-Requested-With" to "XMLHttpRequest"),
+                        headers = mapOf(
+                            "X-Requested-With" to "XMLHttpRequest",
+                            "Origin" to baseUrl
+                        ),
                         referer = data,
                         timeout = 15_000L
                     ).document.selectFirst("iframe")?.getIframeAttr()
@@ -271,8 +276,16 @@ class Kurakura21Provider : MainAPI() {
             if (src.contains("youtube", ignoreCase = true) || src.contains("youtu.be", ignoreCase = true)) {
                 continue
             }
+            val httpsUrl = httpsify(src)
             try {
-                loadExtractor(httpsify(src), referer, subtitleCallback, linkCallback)
+                when {
+                    httpsUrl.contains("kr21.click", ignoreCase = true) ->
+                        KR21_EXTRACTOR.getUrl(httpsUrl, referer, subtitleCallback, linkCallback)
+                    httpsUrl.contains("k21cdn.click", ignoreCase = true) ->
+                        K21CDN_EXTRACTOR.getUrl(httpsUrl, referer, subtitleCallback, linkCallback)
+                    else ->
+                        loadExtractor(httpsUrl, referer, subtitleCallback, linkCallback)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
