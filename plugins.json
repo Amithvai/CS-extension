@@ -112,6 +112,26 @@
     "name": "KlikxxiProvider"
   },
   {
+    "iconUrl": "https://kurakura21.com/wp-content/uploads/2025/05/cropped-favicon-60x60.jpg",
+    "fileHash": "sha256-b9bd5d17176059e247baa3f69c41877e16f77c3612a5e5ba265dae72fa4161dc",
+    "apiVersion": 1,
+    "repositoryUrl": "https://github.com/Amithvai/CS-extension",
+    "fileSize": 45792,
+    "status": 1,
+    "language": "id",
+    "authors": [
+      "MWK"
+    ],
+    "tvTypes": [
+      "NSFW"
+    ],
+    "version": 1,
+    "internalName": "Kurakura21Provider",
+    "description": "Kurakura21 \u2014 Streaming 18+ Sub Indo",
+    "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/Kurakura21Provider.cs3",
+    "name": "Kurakura21Provider"
+  },
+  {
     "iconUrl": "https://play-lh.googleusercontent.com/EFMkS1T-8txjLFIl9QxjcTRLa7a7Muv08C04b7ongYgodoY_b2T3GpxzGAQEx-eitfQ=w256",
     "fileHash": "sha256-863e008f190a7e5e31b8477639e7990a6a602df285bfec637f5c3a430b2e3f74",
     "apiVersion": 1,
