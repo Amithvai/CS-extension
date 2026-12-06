@@ -66,10 +66,10 @@
     "name": "AnimexinProvider"
   },
   {
-    "fileHash": "sha256-2c909b08e25b60533f38d798eafd7446b32a3c3e3115b2b6d7cae2ce7ec2c586",
+    "fileHash": "sha256-27b484a1c7ed7f14e94c56e1885a46699faad104c4ba95ee188c2ebf44b24c2c",
     "apiVersion": 1,
     "repositoryUrl": "https://github.com/Amithvai/CS-extension",
-    "fileSize": 52555,
+    "fileSize": 55625,
     "status": 1,
     "language": "id",
     "authors": [
@@ -82,7 +82,7 @@
       "Anime",
       "AsianDrama"
     ],
-    "version": 19,
+    "version": 20,
     "internalName": "Dutamovie",
     "description": "DutaMovie - Streaming Movie and TV Series",
     "url": "https://raw.githubusercontent.com/Amithvai/CS-extension/builds/Dutamovie.cs3",
