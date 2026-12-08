@@ -165,7 +165,7 @@ class AnimexinProvider : MainAPI() {
      *  - Option pertama hanya label dropdown (value kosong/non-base64) -> decode
      *    dibungkus runCatching dan value kosong dilewati agar tidak crash.
      *  - Satu option bisa berisi >1 iframe -> semua iframe di-iterasi.
-     *  - mega.nz sengaja dilewati (tidak ada extractor yang bisa memutar embed-nya).
+     *  - mega.nz ditangani oleh MegaStream (via Cloudflare Worker proxy).
      *  - animexinfansub.seekplayer.vip adalah SPA (player JS), belum ada
      *    extractor -> loadExtractor hanya no-op untuk URL itu. Hal yang sama
      *    berlaku untuk gdriveplayer.to & terabox.com di episode lama/RAW,
@@ -193,7 +193,7 @@ class AnimexinProvider : MainAPI() {
             val decoded = runCatching { base64Decode(base64) }.getOrNull() ?: return@forEach
             Jsoup.parse(decoded).select("iframe").forEach { iframe ->
                 val url = Http(iframe.attr("src").trim())
-                if (url.startsWith("http") && !url.contains("mega.nz") && processed.add(url)) {
+                if (url.startsWith("http") && processed.add(url)) {
                     runCatching {
                         loadExtractor(url, "$mainUrl/", subtitleCallback, countingCallback)
                     }

@@ -191,3 +191,38 @@ class FilelionsOnline : VidHidePro() {
     override var name = "Filelions"
     override var mainUrl = "https://filelions.online"
 }
+
+/**
+ * Extractor untuk link Mega (mega.nz/embed/ID#KEY, mega.nz/file/ID#KEY,
+ * atau format lama mega.nz/#!ID!KEY) via Cloudflare Worker proxy.
+ * Tidak melakukan pre-fetch ke worker agar tidak memicu limit bandwidth Mega (509).
+ */
+class MegaStream : ExtractorApi() {
+    override val name = "Mega"
+    override val mainUrl = "https://mega.nz"
+    override val requiresReferer = false
+
+    companion object {
+        private const val WORKER_BASE = "https://mega-stream-worker.xr3ed-edge.workers.dev"
+        private val MEGA_NEW_REGEX = Regex("""mega\.nz/(?:file|embed)/([A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)""")
+        private val MEGA_OLD_REGEX = Regex("""mega\.(?:co\.)?nz/#!([A-Za-z0-9_-]+)!([A-Za-z0-9_-]+)""")
+    }
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val match = MEGA_NEW_REGEX.find(url) ?: MEGA_OLD_REGEX.find(url) ?: return
+        val id = match.groupValues[1]
+        val key = match.groupValues[2]
+        val streamUrl = "$WORKER_BASE/stream/$id/$key"
+
+        callback.invoke(
+            newExtractorLink(name, name, streamUrl, ExtractorLinkType.VIDEO) {
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+}

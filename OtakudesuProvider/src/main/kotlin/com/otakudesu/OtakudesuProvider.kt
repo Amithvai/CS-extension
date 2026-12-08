@@ -20,6 +20,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -40,7 +41,6 @@ class OtakudesuProvider : MainAPI() {
         // Host download/stream yang tidak punya extractor (butuh captcha/akun)
         // atau tidak didukung CloudStream — dilewati berdasarkan nama link.
         val mirrorBlackList = arrayOf(
-            "Mega",       // mega.nz: tidak ada extractor di CloudStream
             "Otakufiles", // host mati
             "Viking",     // vikingfile.com: butuh Turnstile captcha
             "Zippy",      // zippyshare: host mati permanen
@@ -317,9 +317,12 @@ class OtakudesuProvider : MainAPI() {
         val document = response.document
 
         val found = AtomicBoolean(false)
+        val seenUrls = ConcurrentHashMap.newKeySet<String>()
         val wrappedCallback: (ExtractorLink) -> Unit = { link ->
-            found.set(true)
-            callback(link)
+            if (seenUrls.add(link.url)) {
+                found.set(true)
+                callback(link)
+            }
         }
 
         runAllAsync(
@@ -354,9 +357,6 @@ class OtakudesuProvider : MainAPI() {
                         ?: return@runAllAsync
 
                     document.select("div.mirrorstream > ul > li").amap { li ->
-                        // mega.nz tidak punya extractor di CloudStream — skip sebelum AJAX
-                        if (li.text().contains("mega", true)) return@amap null
-
                         val dataContent = li.select("a").attr("data-content")
                         if (dataContent.isNotBlank()) {
                             val decodedData = runCatching { base64Decode(dataContent) }.getOrNull() ?: return@amap null
@@ -431,6 +431,11 @@ class OtakudesuProvider : MainAPI() {
     private suspend fun resolveRedirectUrl(url: String, referer: String): String? {
         var currentUrl = url
         repeat(5) {
+            if (currentUrl.contains("mega.nz/", ignoreCase = true) ||
+                currentUrl.contains("mega.co.nz/", ignoreCase = true)
+            ) {
+                return currentUrl
+            }
             val response = try {
                 app.get(currentUrl, referer = referer, allowRedirects = false, timeout = 15_000L)
             } catch (e: CancellationException) {

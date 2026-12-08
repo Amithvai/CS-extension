@@ -520,28 +520,10 @@ class AnichinProvider : MainAPI() {
                 Jsoup.parse(decoded).select("iframe[src]").mapTo(links) { it.attr("src") }
             }
 
-            // Host yang diketahui tidak bisa diputar extractor mana pun di
-            // CloudStream (mega.nz — preseden Sama di provider lain repo ini)
-            // dilewati secara eksplisit, bukan dicoba lalu gagal diam-diam.
-            val skippedHosts = Collections.synchronizedSet(linkedSetOf<String>())
-            val playableLinks = links.filter { link ->
-                val host = hostOf(fixUrl(link)) ?: link
-                if (host.contains("mega.nz")) {
-                    skippedHosts.add("mega.nz (tidak ada extractor)")
-                    false
-                } else {
-                    true
-                }
-            }
+            val playableLinks = links.filter { it.isNotBlank() }
 
             if (playableLinks.isEmpty()) {
-                throw ErrorLoadingException(
-                    if (skippedHosts.isNotEmpty()) {
-                        "Tidak ada server video yang dapat diputar (dilewati: ${skippedHosts.joinToString(", ")})"
-                    } else {
-                        "Tidak ada server video di halaman ini"
-                    }
-                )
+                throw ErrorLoadingException("Tidak ada server video di halaman ini")
             }
 
             // Keberhasilan diukur dari jumlah link yang BENAR-BENAR ter-emit,
@@ -549,7 +531,7 @@ class AnichinProvider : MainAPI() {
             // gagal sering hanya return diam-diam tanpa callback sama sekali.
             val emitted = AtomicInteger(0)
             val failures = Collections.synchronizedSet(linkedSetOf<String>())
-            playableLinks.filter { it.isNotBlank() }.amap { link ->
+            playableLinks.amap { link ->
                 val fixedLink = fixUrl(link)
                 val hostLabel = hostOf(fixedLink) ?: fixedLink
                 val localEmitted = AtomicInteger(0)

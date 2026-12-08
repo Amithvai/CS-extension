@@ -43,5 +43,6 @@ class AnimexinProviderPlugin : Plugin() {
         registerExtractorAPI(wishfast())
         registerExtractorAPI(waaw())
         registerExtractorAPI(FileMoonSx())
+        registerExtractorAPI(MegaStream())
     }
 }

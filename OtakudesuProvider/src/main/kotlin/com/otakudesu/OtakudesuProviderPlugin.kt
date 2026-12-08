@@ -16,6 +16,7 @@ class OtakuDesuProviderPlugin : Plugin() {
         registerExtractorAPI(Filedon())
         registerExtractorAPI(OdVidHide())
         registerExtractorAPI(VidHideFast())
+        registerExtractorAPI(MegaStream())
         // (VidhidePacked adalah base class OdVidHide/VidHideFast — jangan didaftarkan)
         // Host download yang masih hidup
         registerExtractorAPI(PixelDrain())

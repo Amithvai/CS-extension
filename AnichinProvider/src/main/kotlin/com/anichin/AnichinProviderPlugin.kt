@@ -57,5 +57,6 @@ class AnichinProviderPlugin : Plugin() {
         registerExtractorAPI(FilelionsOnline())
         registerExtractorAPI(DoodMy3Cloud())
         registerExtractorAPI(NuvorelStreamRuby())
+        registerExtractorAPI(MegaStream())
     }
 }
