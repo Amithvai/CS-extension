@@ -28,36 +28,40 @@ class MovieboxProvider : MainAPI() {
         TvType.AsianDrama
     )
 
-    // Catalog menus paginate deep (filter: ~150k+ items, trending: 200+ pages);
-    // rank: menus are short curated lists kept for the popular categories.
+    // Hybrid catalog menus: trending + filter (with channelId and optional country)
+    // paginate deep while avoiding short curated ranking lists that go stale.
     override val mainPage: List<MainPageData> = mainPageOf(
+        "trending:ONEROOM_MOVIE" to "Trending Movies",
         "filter:1" to "Movies",
         "filter:2" to "TV Series",
-        "trending:ONEROOM_MOVIE" to "Trending Movies",
-        "trending:ONEROOM_ANIMATION" to "Animation",
-        "rank:8049887023940913872" to "Box Office",
-        "rank:6528093688173053896" to "Indonesian Movies",
-        "rank:5283462032510044280" to "Indonesian Drama",
-        "rank:4230655749032234008" to "Asian Movies",
-        "rank:4380734070238626200" to "K-Drama",
-        "rank:8624142774394406504" to "C-Drama",
-        "rank:4133256925603588432" to "J-Drama",
-        "rank:1164329479448281992" to "Thai-Drama",
-        "rank:62133389738001440" to "Anime",
+        "filter:7" to "Short Drama",
+        "filter:1:Indonesia" to "Indonesian Movies",
+        "filter:2:Indonesia" to "Indonesian Series",
+        "filter:2:Korea" to "K-Drama",
+        "filter:2:China" to "C-Drama",
+        "filter:2:Japan" to "J-Drama",
+        "filter:2:Thailand" to "Thai-Drama",
+        "trending:ONEROOM_ANIMATION" to "Anime & Animation",
     )
 
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest,
     ): HomePageResponse {
-        val (kind, value) = request.data.split(":", limit = 2)
+        val parts = request.data.split(":")
+        val kind = parts.firstOrNull().orEmpty()
+        val value = parts.getOrNull(1).orEmpty()
         val items = when (kind) {
             "filter" -> {
-                val body = mapOf(
-                    "channelId" to (value.toIntOrNull() ?: 1),
-                    "page" to page,
-                    "perPage" to 28,
-                ).toJson().toRequestBody(RequestBodyTypes.JSON.toMediaTypeOrNull())
+                val channelId = value.toIntOrNull() ?: 1
+                val country = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+                val payload = buildMap<String, Any> {
+                    put("channelId", channelId)
+                    put("page", page)
+                    put("perPage", 28)
+                    if (country != null) put("country", country)
+                }
+                val body = payload.toJson().toRequestBody(RequestBodyTypes.JSON.toMediaTypeOrNull())
                 app.post("$apiUrl/subject/filter", requestBody = body, timeout = TIMEOUT)
                     .text.let { AppUtils.tryParseJson<Media>(it) }?.data?.items
             }
@@ -157,7 +161,9 @@ class MovieboxProvider : MainAPI() {
         val poster = subject.cover?.url
         val tags = subject.genre?.split(",")?.map { it.trim() }
         val year = subject.releaseDate?.take(4)?.toIntOrNull()
-        val tvType = mapTvType(subject.subjectType)
+        val mappedType = mapTvType(subject.subjectType)
+        val hasSeriesEpisodes = document.resource?.seasons?.any { (it.maxEp ?: 0) > 0 } == true
+        val tvType = if (mappedType != TvType.TvSeries && hasSeriesEpisodes) TvType.TvSeries else mappedType
         val description = subject.description
         val trailer = subject.trailer?.videoAddress?.url
         val rating = subject.imdbRatingValue?.toDoubleOrNull()
@@ -296,10 +302,55 @@ class MovieboxProvider : MainAPI() {
         val hlsStreams = play?.hls.orEmpty().filter { !it.url.isNullOrBlank() }
         val dashStreams = play?.dash.orEmpty().filter { !it.url.isNullOrBlank() }
         if (mp4Streams.isEmpty() && hlsStreams.isEmpty() && dashStreams.isEmpty()) {
+            val downloadData = safeRun {
+                app.get(
+                    "$apiUrl/subject/download?subjectId=$mediaId&se=$season&ep=$episode&detailPath=$detailPath",
+                    headers = mapOf(
+                        "Accept" to "*/*",
+                        "Origin" to DOWNLOAD_ORIGIN,
+                    ),
+                    referer = DOWNLOAD_REFERER,
+                    timeout = TIMEOUT,
+                ).text.let { AppUtils.tryParseJson<Media>(it) }?.data
+            }
+            val downloads = downloadData?.downloads.orEmpty().filter { !it.url.isNullOrBlank() }
+            if (downloads.isNotEmpty()) {
+                downloadData?.captions.orEmpty().forEach { subtitle ->
+                    val url = subtitle.url ?: return@forEach
+                    subtitleCallback.invoke(newSubtitleFile(subtitle.lanName.orEmpty(), url))
+                }
+                downloads.forEach { item ->
+                    val url = item.url ?: return@forEach
+                    val linkType = when {
+                        url.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+                        url.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+                        url.contains(".mp4", ignoreCase = true) || url.contains(".mkv", ignoreCase = true) -> ExtractorLinkType.VIDEO
+                        else -> INFER_TYPE
+                    }
+                    callback.invoke(
+                        newExtractorLink(
+                            this@MovieboxProvider.name,
+                            if (item.resolution != null) "${this@MovieboxProvider.name} ${item.resolution}p" else this@MovieboxProvider.name,
+                            url,
+                            linkType,
+                        ) {
+                            this.referer = DOWNLOAD_REFERER
+                            this.headers = mapOf(
+                                "Referer" to DOWNLOAD_REFERER,
+                                "Origin" to DOWNLOAD_ORIGIN,
+                            )
+                            this.quality = item.resolution?.let { getQualityFromName(it.toString()) } ?: Qualities.Unknown.value
+                        }
+                    )
+                }
+                return@coroutineScope true
+            }
+
             val reason = when {
-                play == null -> "Gagal menghubungi server streaming MovieBox"
-                play.vipLocked == true -> "Konten ini terkunci VIP di MovieBox"
-                play.limited == true -> "Batas pemutaran MovieBox tercapai (${play.limitedCode.orEmpty()})"
+                play == null && downloadData == null -> "Gagal menghubungi server streaming MovieBox"
+                play?.vipLocked == true || downloadData?.vipLocked == true -> "Konten ini terkunci VIP di MovieBox"
+                play?.limited == true -> "Batas pemutaran MovieBox tercapai (${play.limitedCode.orEmpty()})"
+                downloadData?.limited == true -> "Batas pemutaran MovieBox tercapai (${downloadData.limitedCode.orEmpty()})"
                 else -> "Stream tidak tersedia di MovieBox"
             }
             throw ErrorLoadingException(reason)
@@ -388,10 +439,12 @@ class MovieboxProvider : MainAPI() {
         private const val TIMEOUT = 15_000L
         private const val SPA_VIDEO_PAGE = "/spa/videoPlayPage/movies"
         private const val CLIENT_INFO_HEADER = """{"timezone":"Asia/Jakarta"}"""
+        private const val DOWNLOAD_ORIGIN = "https://videodownloader.site"
+        private const val DOWNLOAD_REFERER = "https://videodownloader.site/"
 
         fun mapTvType(subjectType: Int?): TvType = when (subjectType) {
             1 -> TvType.Movie
-            2 -> TvType.TvSeries
+            2, 7 -> TvType.TvSeries
             else -> TvType.Movie
         }
     }
@@ -420,6 +473,7 @@ data class Media(
         @JsonProperty("streams") val streams: List<Stream>? = null,
         @JsonProperty("dash") val dash: List<Stream>? = null,
         @JsonProperty("hls") val hls: List<Stream>? = null,
+        @JsonProperty("downloads") val downloads: List<DownloadItem>? = null,
         @JsonProperty("captions") val captions: List<Caption>? = null,
         @JsonProperty("hasResource") val hasResource: Boolean? = null,
         @JsonProperty("limited") val limited: Boolean? = null,
@@ -435,6 +489,13 @@ data class Media(
             @JsonProperty("signHeaderKey") val signHeaderKey: String? = null,
             @JsonProperty("codecName") val codecName: String? = null,
             @JsonProperty("vipLocked") val vipLocked: Boolean? = null,
+        )
+
+        data class DownloadItem(
+            @JsonProperty("id") val id: String? = null,
+            @JsonProperty("url") val url: String? = null,
+            @JsonProperty("resolution") val resolution: Int? = null,
+            @JsonProperty("size") val size: String? = null,
         )
 
         data class Caption(
